@@ -57,7 +57,7 @@ fun TestOfficialVectors32Byte(t: ^testing.Test) {
 		"d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
 		"e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
 		"68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe",
-		"bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"
+		"bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
 	]
 	let keyedHashes: List[String] = [
 		"92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26",
@@ -69,7 +69,7 @@ fun TestOfficialVectors32Byte(t: ^testing.Test) {
 		"357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69",
 		"879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1",
 		"160fb7538a11d83b9b311825a6baef08484d6aabb8276900a1fb08648085cca2",
-		"1c35d1a5811083fd7119f5d5d1ba027b4d01c0c6c49fb6ff2cf75393ea5db4a7"
+		"1c35d1a5811083fd7119f5d5d1ba027b4d01c0c6c49fb6ff2cf75393ea5db4a7",
 	]
 	let derivedKeys: List[String] = [
 		"2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d",
@@ -81,7 +81,7 @@ fun TestOfficialVectors32Byte(t: ^testing.Test) {
 		"effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb",
 		"7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23",
 		"18a76cadb7e87ef4ed8faa11a9f79a0561dfc2b49e00d2c654405f479bcf34c8",
-		"4652cff7a3f385a6103b5c260fc1593e13c778dbe608efb092fe7ee69df6e9c6"
+		"4652cff7a3f385a6103b5c260fc1593e13c778dbe608efb092fe7ee69df6e9c6",
 	]
 
 	var i: I64 = 0
@@ -105,7 +105,7 @@ fun TestOfficialXofVectors131Bytes(t: ^testing.Test) {
 	let expectedKeyed0 = "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d3b73cbf97b797d5e59948c7ef788f54372df45e45e4293c7dc18c1d41144a9758be58960856be1eabbe22c2653190de560ca3b2ac4aa692a9210694254c371e851bc8f"
 	let expectedDerive0 = "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d905630c8be290dfcf3e6842f13bddd573c098c3f17361f1f206b8cad9d088aa4a3f746752c6b0ce6a83b0da81d59649257cdf8eb3e9f7d4998e41021fac119deefb896224ac99f860011f73609e6e0e4540f93b273e56547dfd3aa1a035ba6689d89a0"
 
-	var buf: Array[U8, 131] = Array.Zero()
+	let buf: Array[U8, 131] = Array.Zero()
 	var h0 = Hasher.New()
 	h0.Update(empty.AsSlice())
 	h0.FinalizeInto(buf.AsSlice())
@@ -130,10 +130,10 @@ fun TestOfficialXofVectors131Bytes(t: ^testing.Test) {
 	h1025.Update(in1025.AsSlice())
 	var r1025 = h1025.FinalizeXof()
 
-	var p1: Array[U8, 1] = Array.Zero()
-	var p2: Array[U8, 17] = Array.Zero()
-	var p3: Array[U8, 46] = Array.Zero()
-	var p4: Array[U8, 67] = Array.Zero()
+	let p1: Array[U8, 1] = Array.Zero()
+	let p2: Array[U8, 17] = Array.Zero()
+	let p3: Array[U8, 46] = Array.Zero()
+	let p4: Array[U8, 67] = Array.Zero()
 	r1025.Fill(p1.AsSlice())
 	r1025.Fill(p2.AsSlice())
 	r1025.Fill(p3.AsSlice())
@@ -198,7 +198,7 @@ fun TestStreamingResetAndNonDestructiveFinalize(t: ^testing.Test) {
 
 @Test
 fun TestFinalizeIntoListAndArrayZeroLen(t: ^testing.Test) {
-	var emptyOut: Array[U8, 0] = []
+	let emptyOut: Array[U8, 0] = []
 	let h = Hasher.New()
 	h.FinalizeInto(emptyOut.AsSlice())
 
@@ -227,10 +227,10 @@ fun TestSs2022SessionSubkeyDeriveKey(t: ^testing.Test) {
 
 	var h = Hasher.NewDeriveKey("shadowsocks 2022 session subkey")
 	h.Update(keyMaterial.AsSlice())
-	var subkey64: Array[U8, 64] = Array.Zero()
+	let subkey64: Array[U8, 64] = Array.Zero()
 	h.FinalizeInto(subkey64.AsSlice())
 	t.Equal(
 		BytesToHex(subkey64.AsSlice()),
-		"374fca03e4dae7f998fd7e59c1edfcc8e3197f4db1c19ca1671be3b66a92ddda1b48ddb42b7ca91499a768de3fac3aa27f78360b9970878053418436f5f941aa"
+		"374fca03e4dae7f998fd7e59c1edfcc8e3197f4db1c19ca1671be3b66a92ddda1b48ddb42b7ca91499a768de3fac3aa27f78360b9970878053418436f5f941aa",
 	)
 }

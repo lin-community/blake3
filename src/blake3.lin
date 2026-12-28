@@ -70,7 +70,7 @@ def OutputReader {
 							self.blockWords,
 							self.outputBlockIndex,
 							self.blockLen,
-							self.flags | ROOT
+							self.flags | ROOT,
 						))
 						self.hasCurrentBlock = true
 						self.byteOffset = 0
@@ -184,7 +184,7 @@ fun MakeParentOutput(
 	leftChildCv: Array[U32, 8],
 	rightChildCv: Array[U32, 8],
 	keyWords: Array[U32, 8],
-	flags: U32
+	flags: U32,
 ) -> Output {
 	Output{
 		inputChainingValue: keyWords
@@ -296,7 +296,7 @@ def Hasher {
 	/// Finalizes the digest into a 32-byte array without mutating `self`.
 	@NoGC
 	pub fun Finalize(self) -> Array[U8, 32] {
-		var out: Array[U8, 32] = Array.Zero()
+		let out: Array[U8, 32] = Array.Zero()
 		var reader = self.FinalizeXof()
 		reader.Fill(out.AsSlice())
 		out
