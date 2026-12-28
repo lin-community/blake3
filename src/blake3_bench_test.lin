@@ -1,0 +1,59 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchPayload(n: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push((i % 251) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchBlake3Hash_64B(b: ^testing.Bench) {
+	let data = BenchPayload(64)
+	let sl = data.AsSlice()
+	b.SetBytes(64)
+	b.Iter(() => { b.Keep(Hash(sl)) })
+}
+
+@Bench
+fun BenchBlake3Hash_1KB(b: ^testing.Bench) {
+	let data = BenchPayload(1024)
+	let sl = data.AsSlice()
+	b.SetBytes(1024)
+	b.Iter(() => { b.Keep(Hash(sl)) })
+}
+
+@Bench
+fun BenchBlake3Hash_64KB(b: ^testing.Bench) {
+	let data = BenchPayload(65536)
+	let sl = data.AsSlice()
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(Hash(sl)) })
+}
+
+@Bench
+fun BenchBlake3Xof_1KB(b: ^testing.Bench) {
+	let data = BenchPayload(64)
+	var h = Hasher.New()
+	h.Update(data.AsSlice())
+	var out: Array[U8, 1024] = Array.Zero()
+	b.SetBytes(1024)
+	b.Iter(() => {
+		var r = h.FinalizeXof()
+		r.Fill(out.AsSlice())
+		b.Keep(out[0])
+	})
+}
+
+@Bench
+fun BenchBlake3DeriveKey_64B(b: ^testing.Bench) {
+	let mat = BenchPayload(64)
+	let sl = mat.AsSlice()
+	b.SetBytes(64)
+	b.Iter(() => { b.Keep(DeriveKey("shadowsocks 2022 session subkey", sl)) })
+}

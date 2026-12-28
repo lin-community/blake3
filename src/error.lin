@@ -1,0 +1,52 @@
+//! Structured error types for `blake3`.
+@file:NoGC
+
+/// Categorized error kinds for `blake3` helpers.
+pub enum Blake3ErrorKind {
+	InvalidKeyLength
+	OutputBufferTooSmall
+}
+
+def Blake3ErrorKind: Eq, ToString {
+	pub fun Eq(self, other: Blake3ErrorKind) -> Bool {
+		match self {
+			.InvalidKeyLength => match other {
+				.InvalidKeyLength => true
+				_ => false
+			}
+			.OutputBufferTooSmall => match other {
+				.OutputBufferTooSmall => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidKeyLength => "invalid_key_length"
+			.OutputBufferTooSmall => "output_buffer_too_small"
+		}
+	}
+}
+
+/// Structured error value for `blake3` helpers.
+pub struct Blake3Error {
+	pub kind: Blake3ErrorKind
+	pub message: String
+}
+
+def Blake3Error {
+	pub fun New(kind: Blake3ErrorKind, message: String) -> Blake3Error {
+		Blake3Error{ kind: kind; message: message }
+	}
+}
+
+def Blake3Error: Eq, ToString {
+	pub fun Eq(self, other: Blake3Error) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}

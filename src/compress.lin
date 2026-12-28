@@ -1,0 +1,230 @@
+//! Zero-GC BLAKE3 compression function and constants.
+@file:NoGC
+
+pub const OUT_LEN: I64 = 32
+pub const KEY_LEN: I64 = 32
+pub const BLOCK_LEN: I64 = 64
+pub const CHUNK_LEN: I64 = 1024
+pub const MAX_DEPTH: I64 = 54
+
+pub const CHUNK_START: U32 = 1u32
+pub const CHUNK_END: U32 = 2u32
+pub const PARENT: U32 = 4u32
+pub const ROOT: U32 = 8u32
+pub const KEYED_HASH: U32 = 16u32
+pub const DERIVE_KEY_CONTEXT: U32 = 32u32
+pub const DERIVE_KEY_MATERIAL: U32 = 64u32
+
+pub const IV: Array[U32, 8] = [
+	0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32, 0x510E527Fu32, 0x9B05688Cu32,
+	0x1F83D9ABu32, 0x5BE0CD19u32
+]
+
+@Inline
+fun Rotr32(x: U32, n: U32) -> U32 {
+	(x >> n) | (x << (32u32 - n))
+}
+
+@Inline
+fun LoadU32LE(src: Slice[U8], off: I64) -> U32 {
+	(src[off] as U32) | ((src[off + 1] as U32) << 8u32) | ((src[off + 2] as U32) << 16u32) |
+		((src[off + 3] as U32) << 24u32)
+}
+
+@Inline
+fun LoadU32LEFromBlock(src: Array[U8, 64], off: I64) -> U32 {
+	(src[off] as U32) | ((src[off + 1] as U32) << 8u32) | ((src[off + 2] as U32) << 16u32) |
+		((src[off + 3] as U32) << 24u32)
+}
+
+@Inline
+fun LoadU32LEFromKey(src: Array[U8, 32], off: I64) -> U32 {
+	(src[off] as U32) | ((src[off + 1] as U32) << 8u32) | ((src[off + 2] as U32) << 16u32) |
+		((src[off + 3] as U32) << 24u32)
+}
+
+@Inline
+fun StoreU32LE32(var dst: Array[U8, 32], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+@Inline
+fun StoreU32LE64(var dst: Array[U8, 64], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+/// Converts a 32-byte little-endian key into 8 `U32` words.
+pub fun WordsFromKeyBytes(key: Array[U8, 32]) -> Array[U32, 8] {
+	[
+		LoadU32LEFromKey(key, 0), LoadU32LEFromKey(key, 4), LoadU32LEFromKey(key, 8),
+		LoadU32LEFromKey(key, 12), LoadU32LEFromKey(key, 16), LoadU32LEFromKey(key, 20),
+		LoadU32LEFromKey(key, 24), LoadU32LEFromKey(key, 28)
+	]
+}
+
+/// Converts a 64-byte block array into 16 little-endian `U32` words.
+pub fun WordsFromBlock64(block: Array[U8, 64]) -> Array[U32, 16] {
+	[
+		LoadU32LEFromBlock(block, 0), LoadU32LEFromBlock(block, 4), LoadU32LEFromBlock(block, 8),
+		LoadU32LEFromBlock(block, 12), LoadU32LEFromBlock(block, 16), LoadU32LEFromBlock(block, 20),
+		LoadU32LEFromBlock(block, 24), LoadU32LEFromBlock(block, 28), LoadU32LEFromBlock(block, 32),
+		LoadU32LEFromBlock(block, 36), LoadU32LEFromBlock(block, 40), LoadU32LEFromBlock(block, 44),
+		LoadU32LEFromBlock(block, 48), LoadU32LEFromBlock(block, 52), LoadU32LEFromBlock(block, 56),
+		LoadU32LEFromBlock(block, 60)
+	]
+}
+
+/// Converts a 64-byte slice at offset `off` into 16 little-endian `U32` words.
+pub fun WordsFromSlice64(data: Slice[U8], off: I64) -> Array[U32, 16] {
+	[
+		LoadU32LE(data, off), LoadU32LE(data, off + 4), LoadU32LE(data, off + 8),
+		LoadU32LE(data, off + 12), LoadU32LE(data, off + 16), LoadU32LE(data, off + 20),
+		LoadU32LE(data, off + 24), LoadU32LE(data, off + 28), LoadU32LE(data, off + 32),
+		LoadU32LE(data, off + 36), LoadU32LE(data, off + 40), LoadU32LE(data, off + 44),
+		LoadU32LE(data, off + 48), LoadU32LE(data, off + 52), LoadU32LE(data, off + 56),
+		LoadU32LE(data, off + 60)
+	]
+}
+
+/// Encodes 8 `U32` words as 32 little-endian bytes.
+pub fun WordsToBytes32(words: Array[U32, 8]) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		StoreU32LE32(var out, i * 4, words[i])
+		i += 1
+	}
+	out
+}
+
+/// Encodes 16 `U32` words as 64 little-endian bytes.
+pub fun WordsToBytes64(words: Array[U32, 16]) -> Array[U8, 64] {
+	var out: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		StoreU32LE64(var out, i * 4, words[i])
+		i += 1
+	}
+	out
+}
+
+/// Extracts the first 8 words (chaining value) from a 16-word compression output.
+@Inline
+pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
+	[state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]]
+}
+
+@Inline
+fun G(var s: Array[U32, 16], a: I64, b: I64, c: I64, d: I64, mx: U32, my: U32) {
+	s[a] = s[a] + s[b] + mx
+	s[d] = Rotr32(s[d] ^ s[a], 16u32)
+	s[c] = s[c] + s[d]
+	s[b] = Rotr32(s[b] ^ s[c], 12u32)
+	s[a] = s[a] + s[b] + my
+	s[d] = Rotr32(s[d] ^ s[a], 8u32)
+	s[c] = s[c] + s[d]
+	s[b] = Rotr32(s[b] ^ s[c], 7u32)
+}
+
+@Inline
+fun Round(var s: Array[U32, 16], m: Array[U32, 16]) {
+	// Mix the columns.
+	G(var s, 0, 4, 8, 12, m[0], m[1])
+	G(var s, 1, 5, 9, 13, m[2], m[3])
+	G(var s, 2, 6, 10, 14, m[4], m[5])
+	G(var s, 3, 7, 11, 15, m[6], m[7])
+	// Mix the diagonals.
+	G(var s, 0, 5, 10, 15, m[8], m[9])
+	G(var s, 1, 6, 11, 12, m[10], m[11])
+	G(var s, 2, 7, 8, 13, m[12], m[13])
+	G(var s, 3, 4, 9, 14, m[14], m[15])
+}
+
+@Inline
+fun Permute(m: Array[U32, 16]) -> Array[U32, 16] {
+	[
+		m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13], m[1], m[11], m[12], m[5], m[9], m[14],
+		m[15], m[8]
+	]
+}
+
+/// BLAKE3 7-round compression function over pre-decoded message words.
+/// Executes strictly in `@NoGC` mode with zero heap allocations.
+pub fun CompressWords(
+	cv: Array[U32, 8],
+	blockWords: Array[U32, 16],
+	counter: U64,
+	blockLen: U32,
+	flags: U32
+) -> Array[U32, 16] {
+	var m = blockWords
+	var s: Array[U32, 16] = [
+		cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], IV[0], IV[1], IV[2], IV[3],
+		(counter & 0xFFFFFFFFu64) as U32, (counter >> 32u64) as U32, blockLen, flags
+	]
+
+	Round(var s, m)
+	m = Permute(m)
+	Round(var s, m)
+	m = Permute(m)
+	Round(var s, m)
+	m = Permute(m)
+	Round(var s, m)
+	m = Permute(m)
+	Round(var s, m)
+	m = Permute(m)
+	Round(var s, m)
+	m = Permute(m)
+	Round(var s, m)
+
+	var i: I64 = 0
+	for i < 8 {
+		s[i] = s[i] ^ s[i + 8]
+		s[i + 8] = s[i + 8] ^ cv[i]
+		i += 1
+	}
+	s
+}
+
+/// Compresses a 64-byte block array using the BLAKE3 compression function.
+pub fun Compress(cv: Array[U32, 8], block: Array[U8, 64], counter: U64, blockLen: U32, flags: U32) -> Array[U32, 16] {
+	CompressWords(cv, WordsFromBlock64(block), counter, blockLen, flags)
+}
+
+/// Compresses a 64-byte region directly from `data[off..off+64]`.
+pub fun CompressSlice(
+	cv: Array[U32, 8],
+	data: Slice[U8],
+	off: I64,
+	counter: U64,
+	blockLen: U32,
+	flags: U32
+) -> Array[U32, 16] {
+	CompressWords(cv, WordsFromSlice64(data, off), counter, blockLen, flags)
+}
+
+/// Packs two child chaining values into a 16-word parent block.
+@Inline
+pub fun ParentBlockWords(left: Array[U32, 8], right: Array[U32, 8]) -> Array[U32, 16] {
+	[
+		left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7], right[0], right[1],
+		right[2], right[3], right[4], right[5], right[6], right[7]
+	]
+}
+
+/// Computes the parent node chaining value for two child chaining values.
+pub fun ParentCv(
+	leftChildCv: Array[U32, 8],
+	rightChildCv: Array[U32, 8],
+	keyWords: Array[U32, 8],
+	flags: U32
+) -> Array[U32, 8] {
+	let words = ParentBlockWords(leftChildCv, rightChildCv)
+	First8Words(CompressWords(keyWords, words, 0u64, BLOCK_LEN as U32, flags | PARENT))
+}

@@ -1,0 +1,341 @@
+//! Pure-Lin BLAKE3 cryptographic hash, keyed hash (MAC), XOF, and KDF.
+
+struct Output {
+	inputChainingValue: Array[U32, 8]
+	blockWords: Array[U32, 16]
+	counter: U64
+	blockLen: U32
+	flags: U32
+}
+
+def Output {
+	@NoGC
+	fun ChainingValue(self) -> Array[U32, 8] {
+		First8Words(CompressWords(self.inputChainingValue, self.blockWords, self.counter, self.blockLen, self.flags))
+	}
+
+	@NoGC
+	fun RootBlock(self, outputBlockIndex: U64) -> Array[U8, 64] {
+		WordsToBytes64(CompressWords(self.inputChainingValue, self.blockWords, outputBlockIndex, self.blockLen, self.flags | ROOT))
+	}
+
+	@NoGC
+	fun ToReader(self) -> OutputReader {
+		OutputReader{
+			inputChainingValue: self.inputChainingValue
+			blockWords: self.blockWords
+			blockLen: self.blockLen
+			flags: self.flags
+			outputBlockIndex: 0u64
+			byteOffset: 0
+			currentBlock: Array.Zero()
+			hasCurrentBlock: false
+		}
+	}
+}
+
+/// Arbitrary-length extendable-output (XOF) reader produced by `Hasher.FinalizeXof()`.
+pub struct OutputReader {
+	inputChainingValue: Array[U32, 8]
+	blockWords: Array[U32, 16]
+	blockLen: U32
+	flags: U32
+	outputBlockIndex: U64
+	byteOffset: I64
+	currentBlock: Array[U8, 64]
+	hasCurrentBlock: Bool
+}
+
+def OutputReader {
+	/// Fills `out` with the next `out.Len()` bytes from the BLAKE3 XOF stream.
+	///
+	/// Supports arbitrary output lengths (including > 64 bytes) and repeated
+	/// incremental calls. The caller must pass a writable buffer slice (such as
+	/// `arr.AsSlice()` or `list.AsSlice()`), never a read-only static literal.
+	@NoGC
+	pub fun Fill(var self, out: Slice[U8]) {
+		let total = out.Len()
+		if total <= 0 {
+			return
+		}
+		var written: I64 = 0
+		unsafe {
+			fixed (out) {
+				let dst = out.AsPtr()
+				for written < total {
+					if !self.hasCurrentBlock {
+						self.currentBlock = WordsToBytes64(CompressWords(
+							self.inputChainingValue,
+							self.blockWords,
+							self.outputBlockIndex,
+							self.blockLen,
+							self.flags | ROOT
+						))
+						self.hasCurrentBlock = true
+						self.byteOffset = 0
+					}
+					let avail = BLOCK_LEN - self.byteOffset
+					let remain = total - written
+					let take = if remain < avail { remain } else { avail }
+					var i: I64 = 0
+					for i < take {
+						dst[written + i] = self.currentBlock[self.byteOffset + i]
+						i += 1
+					}
+					written += take
+					self.byteOffset += take
+					if self.byteOffset == BLOCK_LEN {
+						self.outputBlockIndex += 1u64
+						self.byteOffset = 0
+						self.hasCurrentBlock = false
+					}
+				}
+			}
+		}
+	}
+}
+
+struct ChunkState {
+	chainingValue: Array[U32, 8]
+	chunkCounter: U64
+	block: Array[U8, 64]
+	blockLen: I64
+	blocksCompressed: U8
+	flags: U32
+}
+
+def ChunkState {
+	@NoGC
+	fun New(keyWords: Array[U32, 8], chunkCounter: U64, flags: U32) -> ChunkState {
+		ChunkState{
+			chainingValue: keyWords
+			chunkCounter: chunkCounter
+			block: Array.Zero()
+			blockLen: 0
+			blocksCompressed: 0u8
+			flags: flags
+		}
+	}
+
+	@Inline
+	@NoGC
+	fun Len(self) -> I64 {
+		BLOCK_LEN * self.blocksCompressed as I64 + self.blockLen
+	}
+
+	@Inline
+	@NoGC
+	fun StartFlag(self) -> U32 {
+		if self.blocksCompressed == 0u8 {
+			CHUNK_START
+		} else {
+			0u32
+		}
+	}
+
+	@NoGC
+	fun Update(var self, data: Slice[U8], start: I64, end: I64) {
+		var off = start
+		for off < end {
+			if self.blockLen == BLOCK_LEN {
+				let blockFlags = self.flags | self.StartFlag()
+				self.chainingValue = First8Words(Compress(self.chainingValue, self.block, self.chunkCounter, BLOCK_LEN as U32, blockFlags))
+				self.blocksCompressed += 1u8
+				self.block = Array.Zero()
+				self.blockLen = 0
+			}
+
+			if self.blockLen == 0 && end - off > BLOCK_LEN {
+				let blockFlags = self.flags | self.StartFlag()
+				self.chainingValue = First8Words(CompressSlice(self.chainingValue, data, off, self.chunkCounter, BLOCK_LEN as U32, blockFlags))
+				self.blocksCompressed += 1u8
+				off += BLOCK_LEN
+				continue
+			}
+
+			let want = BLOCK_LEN - self.blockLen
+			let avail = end - off
+			let take = if avail < want { avail } else { want }
+			var i: I64 = 0
+			for i < take {
+				self.block[self.blockLen + i] = data[off + i]
+				i += 1
+			}
+			self.blockLen += take
+			off += take
+		}
+	}
+
+	@NoGC
+	fun MakeOutput(self) -> Output {
+		Output{
+			inputChainingValue: self.chainingValue
+			blockWords: WordsFromBlock64(self.block)
+			counter: self.chunkCounter
+			blockLen: self.blockLen as U32
+			flags: self.flags | self.StartFlag() | CHUNK_END
+		}
+	}
+}
+
+@NoGC
+fun MakeParentOutput(
+	leftChildCv: Array[U32, 8],
+	rightChildCv: Array[U32, 8],
+	keyWords: Array[U32, 8],
+	flags: U32
+) -> Output {
+	Output{
+		inputChainingValue: keyWords
+		blockWords: ParentBlockWords(leftChildCv, rightChildCv)
+		counter: 0u64
+		blockLen: BLOCK_LEN as U32
+		flags: PARENT | flags
+	}
+}
+
+/// Incremental BLAKE3 hasher supporting plain hashing, keyed hashing (MAC), and key derivation (KDF).
+pub struct Hasher {
+	chunkState: ChunkState
+	keyWords: Array[U32, 8]
+	cvStack: Array[Array[U32, 8], 54]
+	cvStackLen: I64
+	flags: U32
+}
+
+def Hasher {
+	@NoGC
+	fun NewInternal(keyWords: Array[U32, 8], flags: U32) -> Hasher {
+		Hasher{
+			chunkState: ChunkState.New(keyWords, 0u64, flags)
+			keyWords: keyWords
+			cvStack: Array.Zero()
+			cvStackLen: 0
+			flags: flags
+		}
+	}
+
+	/// Creates a new default BLAKE3 hasher.
+	@NoGC
+	pub fun New() -> Hasher {
+		Hasher.NewInternal(IV, 0u32)
+	}
+
+	/// Creates a new keyed BLAKE3 hasher (MAC mode) using a 32-byte key.
+	@NoGC
+	pub fun NewKeyed(key: Array[U8, 32]) -> Hasher {
+		Hasher.NewInternal(WordsFromKeyBytes(key), KEYED_HASH)
+	}
+
+	/// Creates a new BLAKE3 key derivation hasher for the given context string.
+	@NoGC
+	pub fun NewDeriveKey(context: String) -> Hasher {
+		var ctxHasher = Hasher.NewInternal(IV, DERIVE_KEY_CONTEXT)
+		ctxHasher.Update(context.Bytes())
+		let ctxKey = ctxHasher.Finalize()
+		Hasher.NewInternal(WordsFromKeyBytes(ctxKey), DERIVE_KEY_MATERIAL)
+	}
+
+	@NoGC
+	fun PushStack(var self, cv: Array[U32, 8]) {
+		self.cvStack[self.cvStackLen] = cv
+		self.cvStackLen += 1
+	}
+
+	@NoGC
+	fun PopStack(var self) -> Array[U32, 8] {
+		self.cvStackLen -= 1
+		self.cvStack[self.cvStackLen]
+	}
+
+	@NoGC
+	fun AddChunkChainingValue(var self, newCv: Array[U32, 8], totalChunks: U64) {
+		var cv = newCv
+		var tc = totalChunks
+		for (tc & 1u64) == 0u64 {
+			cv = ParentCv(self.PopStack(), cv, self.keyWords, self.flags)
+			tc = tc >> 1u64
+		}
+		self.PushStack(cv)
+	}
+
+	/// Absorbs `data` into the hasher state.
+	@NoGC
+	pub fun Update(var self, data: Slice[U8]) {
+		let total = data.Len()
+		var off: I64 = 0
+		for off < total {
+			if self.chunkState.Len() == CHUNK_LEN {
+				let chunkCv = self.chunkState.MakeOutput().ChainingValue()
+				let totalChunks = self.chunkState.chunkCounter + 1u64
+				self.AddChunkChainingValue(chunkCv, totalChunks)
+				self.chunkState = ChunkState.New(self.keyWords, totalChunks, self.flags)
+			}
+
+			let want = CHUNK_LEN - self.chunkState.Len()
+			let avail = total - off
+			let take = if avail < want { avail } else { want }
+			self.chunkState.Update(data, off, off + take)
+			off += take
+		}
+	}
+
+	/// Returns an `OutputReader` for arbitrary-length XOF output without mutating `self`.
+	@NoGC
+	pub fun FinalizeXof(self) -> OutputReader {
+		var output = self.chunkState.MakeOutput()
+		var parentNodesRemaining = self.cvStackLen
+		for parentNodesRemaining > 0 {
+			parentNodesRemaining -= 1
+			output = MakeParentOutput(self.cvStack[parentNodesRemaining], output.ChainingValue(), self.keyWords, self.flags)
+		}
+		output.ToReader()
+	}
+
+	/// Finalizes the digest into a 32-byte array without mutating `self`.
+	@NoGC
+	pub fun Finalize(self) -> Array[U8, 32] {
+		var out: Array[U8, 32] = Array.Zero()
+		var reader = self.FinalizeXof()
+		reader.Fill(out.AsSlice())
+		out
+	}
+
+	/// Finalizes `out.Len()` bytes of digest/XOF output into `out` without mutating `self`.
+	@NoGC
+	pub fun FinalizeInto(self, out: Slice[U8]) {
+		var reader = self.FinalizeXof()
+		reader.Fill(out)
+	}
+
+	/// Resets the hasher to its initial empty state while preserving its mode and key/context.
+	@NoGC
+	pub fun Reset(var self) {
+		self.chunkState = ChunkState.New(self.keyWords, 0u64, self.flags)
+		self.cvStackLen = 0
+	}
+}
+
+/// Computes the 32-byte BLAKE3 hash of `data`.
+@NoGC
+pub fun Hash(data: Slice[U8]) -> Array[U8, 32] {
+	var h = Hasher.New()
+	h.Update(data)
+	h.Finalize()
+}
+
+/// Computes the 32-byte keyed BLAKE3 hash (MAC) of `data` using a 32-byte `key`.
+@NoGC
+pub fun KeyedHash(key: Array[U8, 32], data: Slice[U8]) -> Array[U8, 32] {
+	var h = Hasher.NewKeyed(key)
+	h.Update(data)
+	h.Finalize()
+}
+
+/// Derives a 32-byte subkey using BLAKE3 key derivation mode.
+@NoGC
+pub fun DeriveKey(context: String, keyMaterial: Slice[U8]) -> Array[U8, 32] {
+	var h = Hasher.NewDeriveKey(context)
+	h.Update(keyMaterial)
+	h.Finalize()
+}
