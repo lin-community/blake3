@@ -59,6 +59,7 @@ def OutputReader {
 			return
 		}
 		var written: I64 = 0
+		// SAFETY: out is pinned by fixed(out), total == out.Len() > 0, and written + copyLen <= total.
 		unsafe {
 			fixed (out) {
 				let dst = out.AsPtr()
