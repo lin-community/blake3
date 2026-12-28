@@ -1,6 +1,8 @@
 //! Zero-GC BLAKE3 compression function and constants.
 @file:NoGC
 
+import core.mem
+
 pub const OUT_LEN: I64 = 32
 pub const KEY_LEN: I64 = 32
 pub const BLOCK_LEN: I64 = 64
@@ -20,12 +22,43 @@ pub const IV: Array[U32, 8] = [
 	0x1F83D9ABu32, 0x5BE0CD19u32,
 ]
 
-@Inline
-unsafe fun LoadU32LEPtr(p: *U8, off: I64) -> U32 {
-	// SAFETY: Caller guarantees `p + off .. p + off + 4` is in-bounds and pinned.
-	unsafe {
-		(p[off] as U32) | ((p[off + 1] as U32) << 8u32) | ((p[off + 2] as U32) << 16u32) |
-			((p[off + 3] as U32) << 24u32)
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	@Inline
+	unsafe fun LoadU32LEPtr(p: *U8, off: I64) -> U32 {
+		// SAFETY: Caller guarantees `p + off .. p + off + 4` is in-bounds and pinned.
+		unsafe {
+			mem.ReadUnaligned[U32]((p + off) as *U32)
+		}
+	}
+
+	@Inline
+	unsafe fun StoreU32LEPtr(dst: *U8, off: I64, v: U32) {
+		// SAFETY: Caller guarantees `dst + off .. dst + off + 4` is in-bounds and writable.
+		unsafe {
+			mem.WriteUnaligned[U32]((dst + off) as *U32, v)
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@Inline
+	unsafe fun LoadU32LEPtr(p: *U8, off: I64) -> U32 {
+		// SAFETY: Caller guarantees `p + off .. p + off + 4` is in-bounds and pinned.
+		unsafe {
+			(p[off] as U32) | ((p[off + 1] as U32) << 8u32) | ((p[off + 2] as U32) << 16u32) |
+				((p[off + 3] as U32) << 24u32)
+		}
+	}
+
+	@Inline
+	unsafe fun StoreU32LEPtr(dst: *U8, off: I64, v: U32) {
+		// SAFETY: Caller guarantees `dst + off .. dst + off + 4` is in-bounds and writable.
+		unsafe {
+			dst[off] = (v & 0xFFu32) as U8
+			dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+			dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+			dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+		}
 	}
 }
 
@@ -35,41 +68,16 @@ fun LoadU32LE(src: Slice[U8], off: I64) -> U32 {
 		((src[off + 3] as U32) << 24u32)
 }
 
-@Inline
-fun LoadU32LEFromBlock(src: Array[U8, 64], off: I64) -> U32 {
-	(src[off] as U32) | ((src[off + 1] as U32) << 8u32) | ((src[off + 2] as U32) << 16u32) |
-		((src[off + 3] as U32) << 24u32)
-}
-
-@Inline
-fun LoadU32LEFromKey(src: Array[U8, 32], off: I64) -> U32 {
-	(src[off] as U32) | ((src[off + 1] as U32) << 8u32) | ((src[off + 2] as U32) << 16u32) |
-		((src[off + 3] as U32) << 24u32)
-}
-
-@Inline
-fun StoreU32LE32(var dst: Array[U8, 32], off: I64, v: U32) {
-	dst[off] = (v & 0xFFu32) as U8
-	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
-	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
-	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
-}
-
-@Inline
-fun StoreU32LE64(var dst: Array[U8, 64], off: I64, v: U32) {
-	dst[off] = (v & 0xFFu32) as U8
-	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
-	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
-	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
-}
-
 /// Converts a 32-byte little-endian key into 8 `U32` words.
 pub fun WordsFromKeyBytes(key: Array[U8, 32]) -> Array[U32, 8] {
-	[
-		LoadU32LEFromKey(key, 0), LoadU32LEFromKey(key, 4), LoadU32LEFromKey(key, 8),
-		LoadU32LEFromKey(key, 12), LoadU32LEFromKey(key, 16), LoadU32LEFromKey(key, 20),
-		LoadU32LEFromKey(key, 24), LoadU32LEFromKey(key, 28),
-	]
+	// SAFETY: `key` is a fixed 32-byte stack array; all 8 4-byte reads are within `0..32`.
+	unsafe {
+		let p = key.AsPtr()
+		[
+			LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
+			LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28),
+		]
+	}
 }
 
 /// Converts a 64-byte block array into 16 little-endian `U32` words.
@@ -88,7 +96,7 @@ pub fun WordsFromBlock64(block: Array[U8, 64]) -> Array[U32, 16] {
 
 /// Converts a 64-byte slice at offset `off` into 16 little-endian `U32` words.
 pub fun WordsFromSlice64(data: Slice[U8], off: I64) -> Array[U32, 16] {
-	if off < 0 || off + 64 > data.Len() {
+	if off < 0 || data.Len() - off < 64 {
 		return [
 			LoadU32LE(data, off), LoadU32LE(data, off + 4), LoadU32LE(data, off + 8),
 			LoadU32LE(data, off + 12), LoadU32LE(data, off + 16), LoadU32LE(data, off + 20),
@@ -99,7 +107,7 @@ pub fun WordsFromSlice64(data: Slice[U8], off: I64) -> Array[U32, 16] {
 		]
 	}
 	fixed (data) {
-		// SAFETY: `off >= 0 && off + 64 <= data.Len()` is checked above and `data` is pinned by `fixed`.
+		// SAFETY: `off >= 0 && data.Len() - off >= 64` is checked above and `data` is pinned by `fixed`.
 		unsafe {
 			let p = data.AsPtr() + off
 			[
@@ -114,22 +122,52 @@ pub fun WordsFromSlice64(data: Slice[U8], off: I64) -> Array[U32, 16] {
 
 /// Encodes 8 `U32` words as 32 little-endian bytes.
 pub fun WordsToBytes32(words: Array[U32, 8]) -> Array[U8, 32] {
-	var out: Array[U8, 32] = Array.Zero()
-	var i: I64 = 0
-	for i < 8 {
-		StoreU32LE32(var out, i * 4, words[i])
-		i += 1
+	let out: Array[U8, 32] = unsafe mem.Uninit[Array[U8, 32]]()
+	// SAFETY: `out` is a fixed 32-byte stack array; all 32 bytes are written below.
+	unsafe {
+		let p = out.AsPtr()
+		StoreU32LEPtr(p, 0, words[0])
+		StoreU32LEPtr(p, 4, words[1])
+		StoreU32LEPtr(p, 8, words[2])
+		StoreU32LEPtr(p, 12, words[3])
+		StoreU32LEPtr(p, 16, words[4])
+		StoreU32LEPtr(p, 20, words[5])
+		StoreU32LEPtr(p, 24, words[6])
+		StoreU32LEPtr(p, 28, words[7])
 	}
 	out
 }
 
+/// Encodes 16 `U32` words directly into `dst[0..64]` as little-endian bytes.
+@Inline
+unsafe fun WriteWords64Ptr(dst: *U8, words: Array[U32, 16]) {
+	// SAFETY: Caller guarantees `dst[0..64]` is valid and writable.
+	unsafe {
+		StoreU32LEPtr(dst, 0, words[0])
+		StoreU32LEPtr(dst, 4, words[1])
+		StoreU32LEPtr(dst, 8, words[2])
+		StoreU32LEPtr(dst, 12, words[3])
+		StoreU32LEPtr(dst, 16, words[4])
+		StoreU32LEPtr(dst, 20, words[5])
+		StoreU32LEPtr(dst, 24, words[6])
+		StoreU32LEPtr(dst, 28, words[7])
+		StoreU32LEPtr(dst, 32, words[8])
+		StoreU32LEPtr(dst, 36, words[9])
+		StoreU32LEPtr(dst, 40, words[10])
+		StoreU32LEPtr(dst, 44, words[11])
+		StoreU32LEPtr(dst, 48, words[12])
+		StoreU32LEPtr(dst, 52, words[13])
+		StoreU32LEPtr(dst, 56, words[14])
+		StoreU32LEPtr(dst, 60, words[15])
+	}
+}
+
 /// Encodes 16 `U32` words as 64 little-endian bytes.
 pub fun WordsToBytes64(words: Array[U32, 16]) -> Array[U8, 64] {
-	var out: Array[U8, 64] = Array.Zero()
-	var i: I64 = 0
-	for i < 16 {
-		StoreU32LE64(var out, i * 4, words[i])
-		i += 1
+	let out: Array[U8, 64] = unsafe mem.Uninit[Array[U8, 64]]()
+	// SAFETY: `out` is a fixed 64-byte stack array fully written by `WriteWords64Ptr`.
+	unsafe {
+		WriteWords64Ptr(out.AsPtr(), words)
 	}
 	out
 }
@@ -185,464 +223,1511 @@ pub fun CompressWords(
 
 	// Round 0
 	s0 = s0 + s4 + m0
-	s12 = ((s12 ^ s0) >> 16u32) | ((s12 ^ s0) << 16u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 12u32) | ((s4 ^ s8) << 20u32)
+	s12 ^= s0
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s0 = s0 + s4 + m1
-	s12 = ((s12 ^ s0) >> 8u32) | ((s12 ^ s0) << 24u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 7u32) | ((s4 ^ s8) << 25u32)
+	s12 ^= s0
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	s1 = s1 + s5 + m2
-	s13 = ((s13 ^ s1) >> 16u32) | ((s13 ^ s1) << 16u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 12u32) | ((s5 ^ s9) << 20u32)
+	s13 ^= s1
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s1 = s1 + s5 + m3
-	s13 = ((s13 ^ s1) >> 8u32) | ((s13 ^ s1) << 24u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 7u32) | ((s5 ^ s9) << 25u32)
+	s13 ^= s1
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s2 = s2 + s6 + m4
-	s14 = ((s14 ^ s2) >> 16u32) | ((s14 ^ s2) << 16u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 12u32) | ((s6 ^ s10) << 20u32)
+	s14 ^= s2
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s2 = s2 + s6 + m5
-	s14 = ((s14 ^ s2) >> 8u32) | ((s14 ^ s2) << 24u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 7u32) | ((s6 ^ s10) << 25u32)
+	s14 ^= s2
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s3 = s3 + s7 + m6
-	s15 = ((s15 ^ s3) >> 16u32) | ((s15 ^ s3) << 16u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 12u32) | ((s7 ^ s11) << 20u32)
+	s15 ^= s3
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s3 = s3 + s7 + m7
-	s15 = ((s15 ^ s3) >> 8u32) | ((s15 ^ s3) << 24u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 7u32) | ((s7 ^ s11) << 25u32)
+	s15 ^= s3
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s0 = s0 + s5 + m8
-	s15 = ((s15 ^ s0) >> 16u32) | ((s15 ^ s0) << 16u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 12u32) | ((s5 ^ s10) << 20u32)
+	s15 ^= s0
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s0 = s0 + s5 + m9
-	s15 = ((s15 ^ s0) >> 8u32) | ((s15 ^ s0) << 24u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 7u32) | ((s5 ^ s10) << 25u32)
+	s15 ^= s0
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s1 = s1 + s6 + m10
-	s12 = ((s12 ^ s1) >> 16u32) | ((s12 ^ s1) << 16u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 12u32) | ((s6 ^ s11) << 20u32)
+	s12 ^= s1
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s1 = s1 + s6 + m11
-	s12 = ((s12 ^ s1) >> 8u32) | ((s12 ^ s1) << 24u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 7u32) | ((s6 ^ s11) << 25u32)
+	s12 ^= s1
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s2 = s2 + s7 + m12
-	s13 = ((s13 ^ s2) >> 16u32) | ((s13 ^ s2) << 16u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 12u32) | ((s7 ^ s8) << 20u32)
+	s13 ^= s2
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s2 = s2 + s7 + m13
-	s13 = ((s13 ^ s2) >> 8u32) | ((s13 ^ s2) << 24u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 7u32) | ((s7 ^ s8) << 25u32)
+	s13 ^= s2
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s3 = s3 + s4 + m14
-	s14 = ((s14 ^ s3) >> 16u32) | ((s14 ^ s3) << 16u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 12u32) | ((s4 ^ s9) << 20u32)
+	s14 ^= s3
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s3 = s3 + s4 + m15
-	s14 = ((s14 ^ s3) >> 8u32) | ((s14 ^ s3) << 24u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 7u32) | ((s4 ^ s9) << 25u32)
+	s14 ^= s3
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	// Round 1
 	s0 = s0 + s4 + m2
-	s12 = ((s12 ^ s0) >> 16u32) | ((s12 ^ s0) << 16u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 12u32) | ((s4 ^ s8) << 20u32)
+	s12 ^= s0
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s0 = s0 + s4 + m6
-	s12 = ((s12 ^ s0) >> 8u32) | ((s12 ^ s0) << 24u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 7u32) | ((s4 ^ s8) << 25u32)
+	s12 ^= s0
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	s1 = s1 + s5 + m3
-	s13 = ((s13 ^ s1) >> 16u32) | ((s13 ^ s1) << 16u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 12u32) | ((s5 ^ s9) << 20u32)
+	s13 ^= s1
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s1 = s1 + s5 + m10
-	s13 = ((s13 ^ s1) >> 8u32) | ((s13 ^ s1) << 24u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 7u32) | ((s5 ^ s9) << 25u32)
+	s13 ^= s1
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s2 = s2 + s6 + m7
-	s14 = ((s14 ^ s2) >> 16u32) | ((s14 ^ s2) << 16u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 12u32) | ((s6 ^ s10) << 20u32)
+	s14 ^= s2
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s2 = s2 + s6 + m0
-	s14 = ((s14 ^ s2) >> 8u32) | ((s14 ^ s2) << 24u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 7u32) | ((s6 ^ s10) << 25u32)
+	s14 ^= s2
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s3 = s3 + s7 + m4
-	s15 = ((s15 ^ s3) >> 16u32) | ((s15 ^ s3) << 16u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 12u32) | ((s7 ^ s11) << 20u32)
+	s15 ^= s3
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s3 = s3 + s7 + m13
-	s15 = ((s15 ^ s3) >> 8u32) | ((s15 ^ s3) << 24u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 7u32) | ((s7 ^ s11) << 25u32)
+	s15 ^= s3
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s0 = s0 + s5 + m1
-	s15 = ((s15 ^ s0) >> 16u32) | ((s15 ^ s0) << 16u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 12u32) | ((s5 ^ s10) << 20u32)
+	s15 ^= s0
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s0 = s0 + s5 + m11
-	s15 = ((s15 ^ s0) >> 8u32) | ((s15 ^ s0) << 24u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 7u32) | ((s5 ^ s10) << 25u32)
+	s15 ^= s0
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s1 = s1 + s6 + m12
-	s12 = ((s12 ^ s1) >> 16u32) | ((s12 ^ s1) << 16u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 12u32) | ((s6 ^ s11) << 20u32)
+	s12 ^= s1
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s1 = s1 + s6 + m5
-	s12 = ((s12 ^ s1) >> 8u32) | ((s12 ^ s1) << 24u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 7u32) | ((s6 ^ s11) << 25u32)
+	s12 ^= s1
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s2 = s2 + s7 + m9
-	s13 = ((s13 ^ s2) >> 16u32) | ((s13 ^ s2) << 16u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 12u32) | ((s7 ^ s8) << 20u32)
+	s13 ^= s2
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s2 = s2 + s7 + m14
-	s13 = ((s13 ^ s2) >> 8u32) | ((s13 ^ s2) << 24u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 7u32) | ((s7 ^ s8) << 25u32)
+	s13 ^= s2
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s3 = s3 + s4 + m15
-	s14 = ((s14 ^ s3) >> 16u32) | ((s14 ^ s3) << 16u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 12u32) | ((s4 ^ s9) << 20u32)
+	s14 ^= s3
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s3 = s3 + s4 + m8
-	s14 = ((s14 ^ s3) >> 8u32) | ((s14 ^ s3) << 24u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 7u32) | ((s4 ^ s9) << 25u32)
+	s14 ^= s3
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	// Round 2
 	s0 = s0 + s4 + m3
-	s12 = ((s12 ^ s0) >> 16u32) | ((s12 ^ s0) << 16u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 12u32) | ((s4 ^ s8) << 20u32)
+	s12 ^= s0
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s0 = s0 + s4 + m4
-	s12 = ((s12 ^ s0) >> 8u32) | ((s12 ^ s0) << 24u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 7u32) | ((s4 ^ s8) << 25u32)
+	s12 ^= s0
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	s1 = s1 + s5 + m10
-	s13 = ((s13 ^ s1) >> 16u32) | ((s13 ^ s1) << 16u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 12u32) | ((s5 ^ s9) << 20u32)
+	s13 ^= s1
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s1 = s1 + s5 + m12
-	s13 = ((s13 ^ s1) >> 8u32) | ((s13 ^ s1) << 24u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 7u32) | ((s5 ^ s9) << 25u32)
+	s13 ^= s1
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s2 = s2 + s6 + m13
-	s14 = ((s14 ^ s2) >> 16u32) | ((s14 ^ s2) << 16u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 12u32) | ((s6 ^ s10) << 20u32)
+	s14 ^= s2
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s2 = s2 + s6 + m2
-	s14 = ((s14 ^ s2) >> 8u32) | ((s14 ^ s2) << 24u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 7u32) | ((s6 ^ s10) << 25u32)
+	s14 ^= s2
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s3 = s3 + s7 + m7
-	s15 = ((s15 ^ s3) >> 16u32) | ((s15 ^ s3) << 16u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 12u32) | ((s7 ^ s11) << 20u32)
+	s15 ^= s3
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s3 = s3 + s7 + m14
-	s15 = ((s15 ^ s3) >> 8u32) | ((s15 ^ s3) << 24u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 7u32) | ((s7 ^ s11) << 25u32)
+	s15 ^= s3
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s0 = s0 + s5 + m6
-	s15 = ((s15 ^ s0) >> 16u32) | ((s15 ^ s0) << 16u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 12u32) | ((s5 ^ s10) << 20u32)
+	s15 ^= s0
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s0 = s0 + s5 + m5
-	s15 = ((s15 ^ s0) >> 8u32) | ((s15 ^ s0) << 24u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 7u32) | ((s5 ^ s10) << 25u32)
+	s15 ^= s0
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s1 = s1 + s6 + m9
-	s12 = ((s12 ^ s1) >> 16u32) | ((s12 ^ s1) << 16u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 12u32) | ((s6 ^ s11) << 20u32)
+	s12 ^= s1
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s1 = s1 + s6 + m0
-	s12 = ((s12 ^ s1) >> 8u32) | ((s12 ^ s1) << 24u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 7u32) | ((s6 ^ s11) << 25u32)
+	s12 ^= s1
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s2 = s2 + s7 + m11
-	s13 = ((s13 ^ s2) >> 16u32) | ((s13 ^ s2) << 16u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 12u32) | ((s7 ^ s8) << 20u32)
+	s13 ^= s2
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s2 = s2 + s7 + m15
-	s13 = ((s13 ^ s2) >> 8u32) | ((s13 ^ s2) << 24u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 7u32) | ((s7 ^ s8) << 25u32)
+	s13 ^= s2
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s3 = s3 + s4 + m8
-	s14 = ((s14 ^ s3) >> 16u32) | ((s14 ^ s3) << 16u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 12u32) | ((s4 ^ s9) << 20u32)
+	s14 ^= s3
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s3 = s3 + s4 + m1
-	s14 = ((s14 ^ s3) >> 8u32) | ((s14 ^ s3) << 24u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 7u32) | ((s4 ^ s9) << 25u32)
+	s14 ^= s3
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	// Round 3
 	s0 = s0 + s4 + m10
-	s12 = ((s12 ^ s0) >> 16u32) | ((s12 ^ s0) << 16u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 12u32) | ((s4 ^ s8) << 20u32)
+	s12 ^= s0
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s0 = s0 + s4 + m7
-	s12 = ((s12 ^ s0) >> 8u32) | ((s12 ^ s0) << 24u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 7u32) | ((s4 ^ s8) << 25u32)
+	s12 ^= s0
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	s1 = s1 + s5 + m12
-	s13 = ((s13 ^ s1) >> 16u32) | ((s13 ^ s1) << 16u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 12u32) | ((s5 ^ s9) << 20u32)
+	s13 ^= s1
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s1 = s1 + s5 + m9
-	s13 = ((s13 ^ s1) >> 8u32) | ((s13 ^ s1) << 24u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 7u32) | ((s5 ^ s9) << 25u32)
+	s13 ^= s1
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s2 = s2 + s6 + m14
-	s14 = ((s14 ^ s2) >> 16u32) | ((s14 ^ s2) << 16u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 12u32) | ((s6 ^ s10) << 20u32)
+	s14 ^= s2
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s2 = s2 + s6 + m3
-	s14 = ((s14 ^ s2) >> 8u32) | ((s14 ^ s2) << 24u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 7u32) | ((s6 ^ s10) << 25u32)
+	s14 ^= s2
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s3 = s3 + s7 + m13
-	s15 = ((s15 ^ s3) >> 16u32) | ((s15 ^ s3) << 16u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 12u32) | ((s7 ^ s11) << 20u32)
+	s15 ^= s3
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s3 = s3 + s7 + m15
-	s15 = ((s15 ^ s3) >> 8u32) | ((s15 ^ s3) << 24u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 7u32) | ((s7 ^ s11) << 25u32)
+	s15 ^= s3
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s0 = s0 + s5 + m4
-	s15 = ((s15 ^ s0) >> 16u32) | ((s15 ^ s0) << 16u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 12u32) | ((s5 ^ s10) << 20u32)
+	s15 ^= s0
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s0 = s0 + s5 + m0
-	s15 = ((s15 ^ s0) >> 8u32) | ((s15 ^ s0) << 24u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 7u32) | ((s5 ^ s10) << 25u32)
+	s15 ^= s0
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s1 = s1 + s6 + m11
-	s12 = ((s12 ^ s1) >> 16u32) | ((s12 ^ s1) << 16u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 12u32) | ((s6 ^ s11) << 20u32)
+	s12 ^= s1
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s1 = s1 + s6 + m2
-	s12 = ((s12 ^ s1) >> 8u32) | ((s12 ^ s1) << 24u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 7u32) | ((s6 ^ s11) << 25u32)
+	s12 ^= s1
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s2 = s2 + s7 + m5
-	s13 = ((s13 ^ s2) >> 16u32) | ((s13 ^ s2) << 16u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 12u32) | ((s7 ^ s8) << 20u32)
+	s13 ^= s2
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s2 = s2 + s7 + m8
-	s13 = ((s13 ^ s2) >> 8u32) | ((s13 ^ s2) << 24u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 7u32) | ((s7 ^ s8) << 25u32)
+	s13 ^= s2
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s3 = s3 + s4 + m1
-	s14 = ((s14 ^ s3) >> 16u32) | ((s14 ^ s3) << 16u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 12u32) | ((s4 ^ s9) << 20u32)
+	s14 ^= s3
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s3 = s3 + s4 + m6
-	s14 = ((s14 ^ s3) >> 8u32) | ((s14 ^ s3) << 24u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 7u32) | ((s4 ^ s9) << 25u32)
+	s14 ^= s3
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	// Round 4
 	s0 = s0 + s4 + m12
-	s12 = ((s12 ^ s0) >> 16u32) | ((s12 ^ s0) << 16u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 12u32) | ((s4 ^ s8) << 20u32)
+	s12 ^= s0
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s0 = s0 + s4 + m13
-	s12 = ((s12 ^ s0) >> 8u32) | ((s12 ^ s0) << 24u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 7u32) | ((s4 ^ s8) << 25u32)
+	s12 ^= s0
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	s1 = s1 + s5 + m9
-	s13 = ((s13 ^ s1) >> 16u32) | ((s13 ^ s1) << 16u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 12u32) | ((s5 ^ s9) << 20u32)
+	s13 ^= s1
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s1 = s1 + s5 + m11
-	s13 = ((s13 ^ s1) >> 8u32) | ((s13 ^ s1) << 24u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 7u32) | ((s5 ^ s9) << 25u32)
+	s13 ^= s1
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s2 = s2 + s6 + m15
-	s14 = ((s14 ^ s2) >> 16u32) | ((s14 ^ s2) << 16u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 12u32) | ((s6 ^ s10) << 20u32)
+	s14 ^= s2
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s2 = s2 + s6 + m10
-	s14 = ((s14 ^ s2) >> 8u32) | ((s14 ^ s2) << 24u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 7u32) | ((s6 ^ s10) << 25u32)
+	s14 ^= s2
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s3 = s3 + s7 + m14
-	s15 = ((s15 ^ s3) >> 16u32) | ((s15 ^ s3) << 16u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 12u32) | ((s7 ^ s11) << 20u32)
+	s15 ^= s3
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s3 = s3 + s7 + m8
-	s15 = ((s15 ^ s3) >> 8u32) | ((s15 ^ s3) << 24u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 7u32) | ((s7 ^ s11) << 25u32)
+	s15 ^= s3
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s0 = s0 + s5 + m7
-	s15 = ((s15 ^ s0) >> 16u32) | ((s15 ^ s0) << 16u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 12u32) | ((s5 ^ s10) << 20u32)
+	s15 ^= s0
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s0 = s0 + s5 + m2
-	s15 = ((s15 ^ s0) >> 8u32) | ((s15 ^ s0) << 24u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 7u32) | ((s5 ^ s10) << 25u32)
+	s15 ^= s0
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s1 = s1 + s6 + m5
-	s12 = ((s12 ^ s1) >> 16u32) | ((s12 ^ s1) << 16u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 12u32) | ((s6 ^ s11) << 20u32)
+	s12 ^= s1
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s1 = s1 + s6 + m3
-	s12 = ((s12 ^ s1) >> 8u32) | ((s12 ^ s1) << 24u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 7u32) | ((s6 ^ s11) << 25u32)
+	s12 ^= s1
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s2 = s2 + s7 + m0
-	s13 = ((s13 ^ s2) >> 16u32) | ((s13 ^ s2) << 16u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 12u32) | ((s7 ^ s8) << 20u32)
+	s13 ^= s2
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s2 = s2 + s7 + m1
-	s13 = ((s13 ^ s2) >> 8u32) | ((s13 ^ s2) << 24u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 7u32) | ((s7 ^ s8) << 25u32)
+	s13 ^= s2
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s3 = s3 + s4 + m6
-	s14 = ((s14 ^ s3) >> 16u32) | ((s14 ^ s3) << 16u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 12u32) | ((s4 ^ s9) << 20u32)
+	s14 ^= s3
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s3 = s3 + s4 + m4
-	s14 = ((s14 ^ s3) >> 8u32) | ((s14 ^ s3) << 24u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 7u32) | ((s4 ^ s9) << 25u32)
+	s14 ^= s3
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	// Round 5
 	s0 = s0 + s4 + m9
-	s12 = ((s12 ^ s0) >> 16u32) | ((s12 ^ s0) << 16u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 12u32) | ((s4 ^ s8) << 20u32)
+	s12 ^= s0
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s0 = s0 + s4 + m14
-	s12 = ((s12 ^ s0) >> 8u32) | ((s12 ^ s0) << 24u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 7u32) | ((s4 ^ s8) << 25u32)
+	s12 ^= s0
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	s1 = s1 + s5 + m11
-	s13 = ((s13 ^ s1) >> 16u32) | ((s13 ^ s1) << 16u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 12u32) | ((s5 ^ s9) << 20u32)
+	s13 ^= s1
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s1 = s1 + s5 + m5
-	s13 = ((s13 ^ s1) >> 8u32) | ((s13 ^ s1) << 24u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 7u32) | ((s5 ^ s9) << 25u32)
+	s13 ^= s1
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s2 = s2 + s6 + m8
-	s14 = ((s14 ^ s2) >> 16u32) | ((s14 ^ s2) << 16u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 12u32) | ((s6 ^ s10) << 20u32)
+	s14 ^= s2
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s2 = s2 + s6 + m12
-	s14 = ((s14 ^ s2) >> 8u32) | ((s14 ^ s2) << 24u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 7u32) | ((s6 ^ s10) << 25u32)
+	s14 ^= s2
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s3 = s3 + s7 + m15
-	s15 = ((s15 ^ s3) >> 16u32) | ((s15 ^ s3) << 16u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 12u32) | ((s7 ^ s11) << 20u32)
+	s15 ^= s3
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s3 = s3 + s7 + m1
-	s15 = ((s15 ^ s3) >> 8u32) | ((s15 ^ s3) << 24u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 7u32) | ((s7 ^ s11) << 25u32)
+	s15 ^= s3
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s0 = s0 + s5 + m13
-	s15 = ((s15 ^ s0) >> 16u32) | ((s15 ^ s0) << 16u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 12u32) | ((s5 ^ s10) << 20u32)
+	s15 ^= s0
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s0 = s0 + s5 + m3
-	s15 = ((s15 ^ s0) >> 8u32) | ((s15 ^ s0) << 24u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 7u32) | ((s5 ^ s10) << 25u32)
+	s15 ^= s0
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s1 = s1 + s6 + m0
-	s12 = ((s12 ^ s1) >> 16u32) | ((s12 ^ s1) << 16u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 12u32) | ((s6 ^ s11) << 20u32)
+	s12 ^= s1
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s1 = s1 + s6 + m10
-	s12 = ((s12 ^ s1) >> 8u32) | ((s12 ^ s1) << 24u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 7u32) | ((s6 ^ s11) << 25u32)
+	s12 ^= s1
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s2 = s2 + s7 + m2
-	s13 = ((s13 ^ s2) >> 16u32) | ((s13 ^ s2) << 16u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 12u32) | ((s7 ^ s8) << 20u32)
+	s13 ^= s2
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s2 = s2 + s7 + m6
-	s13 = ((s13 ^ s2) >> 8u32) | ((s13 ^ s2) << 24u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 7u32) | ((s7 ^ s8) << 25u32)
+	s13 ^= s2
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s3 = s3 + s4 + m4
-	s14 = ((s14 ^ s3) >> 16u32) | ((s14 ^ s3) << 16u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 12u32) | ((s4 ^ s9) << 20u32)
+	s14 ^= s3
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s3 = s3 + s4 + m7
-	s14 = ((s14 ^ s3) >> 8u32) | ((s14 ^ s3) << 24u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 7u32) | ((s4 ^ s9) << 25u32)
+	s14 ^= s3
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	// Round 6
 	s0 = s0 + s4 + m11
-	s12 = ((s12 ^ s0) >> 16u32) | ((s12 ^ s0) << 16u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 12u32) | ((s4 ^ s8) << 20u32)
+	s12 ^= s0
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s0 = s0 + s4 + m15
-	s12 = ((s12 ^ s0) >> 8u32) | ((s12 ^ s0) << 24u32)
-	s8 = s8 + s12
-	s4 = ((s4 ^ s8) >> 7u32) | ((s4 ^ s8) << 25u32)
+	s12 ^= s0
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s8 += s12
+	s4 ^= s8
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 	s1 = s1 + s5 + m5
-	s13 = ((s13 ^ s1) >> 16u32) | ((s13 ^ s1) << 16u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 12u32) | ((s5 ^ s9) << 20u32)
+	s13 ^= s1
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s1 = s1 + s5 + m0
-	s13 = ((s13 ^ s1) >> 8u32) | ((s13 ^ s1) << 24u32)
-	s9 = s9 + s13
-	s5 = ((s5 ^ s9) >> 7u32) | ((s5 ^ s9) << 25u32)
+	s13 ^= s1
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s9 += s13
+	s5 ^= s9
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s2 = s2 + s6 + m1
-	s14 = ((s14 ^ s2) >> 16u32) | ((s14 ^ s2) << 16u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 12u32) | ((s6 ^ s10) << 20u32)
+	s14 ^= s2
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s2 = s2 + s6 + m9
-	s14 = ((s14 ^ s2) >> 8u32) | ((s14 ^ s2) << 24u32)
-	s10 = s10 + s14
-	s6 = ((s6 ^ s10) >> 7u32) | ((s6 ^ s10) << 25u32)
+	s14 ^= s2
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s10 += s14
+	s6 ^= s10
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s3 = s3 + s7 + m8
-	s15 = ((s15 ^ s3) >> 16u32) | ((s15 ^ s3) << 16u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 12u32) | ((s7 ^ s11) << 20u32)
+	s15 ^= s3
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s3 = s3 + s7 + m6
-	s15 = ((s15 ^ s3) >> 8u32) | ((s15 ^ s3) << 24u32)
-	s11 = s11 + s15
-	s7 = ((s7 ^ s11) >> 7u32) | ((s7 ^ s11) << 25u32)
+	s15 ^= s3
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s11 += s15
+	s7 ^= s11
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s0 = s0 + s5 + m14
-	s15 = ((s15 ^ s0) >> 16u32) | ((s15 ^ s0) << 16u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 12u32) | ((s5 ^ s10) << 20u32)
+	s15 ^= s0
+	s15 = (s15 >> 16u32) | (s15 << 16u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 12u32) | (s5 << 20u32)
 	s0 = s0 + s5 + m10
-	s15 = ((s15 ^ s0) >> 8u32) | ((s15 ^ s0) << 24u32)
-	s10 = s10 + s15
-	s5 = ((s5 ^ s10) >> 7u32) | ((s5 ^ s10) << 25u32)
+	s15 ^= s0
+	s15 = (s15 >> 8u32) | (s15 << 24u32)
+	s10 += s15
+	s5 ^= s10
+	s5 = (s5 >> 7u32) | (s5 << 25u32)
 	s1 = s1 + s6 + m2
-	s12 = ((s12 ^ s1) >> 16u32) | ((s12 ^ s1) << 16u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 12u32) | ((s6 ^ s11) << 20u32)
+	s12 ^= s1
+	s12 = (s12 >> 16u32) | (s12 << 16u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 12u32) | (s6 << 20u32)
 	s1 = s1 + s6 + m12
-	s12 = ((s12 ^ s1) >> 8u32) | ((s12 ^ s1) << 24u32)
-	s11 = s11 + s12
-	s6 = ((s6 ^ s11) >> 7u32) | ((s6 ^ s11) << 25u32)
+	s12 ^= s1
+	s12 = (s12 >> 8u32) | (s12 << 24u32)
+	s11 += s12
+	s6 ^= s11
+	s6 = (s6 >> 7u32) | (s6 << 25u32)
 	s2 = s2 + s7 + m3
-	s13 = ((s13 ^ s2) >> 16u32) | ((s13 ^ s2) << 16u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 12u32) | ((s7 ^ s8) << 20u32)
+	s13 ^= s2
+	s13 = (s13 >> 16u32) | (s13 << 16u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 12u32) | (s7 << 20u32)
 	s2 = s2 + s7 + m4
-	s13 = ((s13 ^ s2) >> 8u32) | ((s13 ^ s2) << 24u32)
-	s8 = s8 + s13
-	s7 = ((s7 ^ s8) >> 7u32) | ((s7 ^ s8) << 25u32)
+	s13 ^= s2
+	s13 = (s13 >> 8u32) | (s13 << 24u32)
+	s8 += s13
+	s7 ^= s8
+	s7 = (s7 >> 7u32) | (s7 << 25u32)
 	s3 = s3 + s4 + m7
-	s14 = ((s14 ^ s3) >> 16u32) | ((s14 ^ s3) << 16u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 12u32) | ((s4 ^ s9) << 20u32)
+	s14 ^= s3
+	s14 = (s14 >> 16u32) | (s14 << 16u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 12u32) | (s4 << 20u32)
 	s3 = s3 + s4 + m13
-	s14 = ((s14 ^ s3) >> 8u32) | ((s14 ^ s3) << 24u32)
-	s9 = s9 + s14
-	s4 = ((s4 ^ s9) >> 7u32) | ((s4 ^ s9) << 25u32)
+	s14 ^= s3
+	s14 = (s14 >> 8u32) | (s14 << 24u32)
+	s9 += s14
+	s4 ^= s9
+	s4 = (s4 >> 7u32) | (s4 << 25u32)
 
 	[
 		s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15, s8 ^ cv[0],
 		s9 ^ cv[1], s10 ^ cv[2], s11 ^ cv[3], s12 ^ cv[4], s13 ^ cv[5], s14 ^ cv[6], s15 ^ cv[7],
 	]
+}
+
+/// Compresses a full 1024-byte chunk directly from pinned pointer `chunkPtr`, keeping the
+/// 8-word chaining value in scalar registers across all 16 blocks with zero intermediate array copies.
+unsafe fun CompressFullChunkPtr(
+	keyWords: Array[U32, 8],
+	chunkPtr: *U8,
+	counter: U64,
+	baseFlags: U32,
+	lastBlockExtraFlags: U32,
+) -> Array[U32, 8] {
+	var cv0 = keyWords[0]
+	var cv1 = keyWords[1]
+	var cv2 = keyWords[2]
+	var cv3 = keyWords[3]
+	var cv4 = keyWords[4]
+	var cv5 = keyWords[5]
+	var cv6 = keyWords[6]
+	var cv7 = keyWords[7]
+	let ctrLo = (counter & 0xFFFFFFFFu64) as U32
+	let ctrHi = (counter >> 32u64) as U32
+
+	// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable.
+	unsafe {
+		var blk: I64 = 0
+		for blk < 16 {
+			let p = chunkPtr + blk * 64
+			let m0 = LoadU32LEPtr(p, 0)
+			let m1 = LoadU32LEPtr(p, 4)
+			let m2 = LoadU32LEPtr(p, 8)
+			let m3 = LoadU32LEPtr(p, 12)
+			let m4 = LoadU32LEPtr(p, 16)
+			let m5 = LoadU32LEPtr(p, 20)
+			let m6 = LoadU32LEPtr(p, 24)
+			let m7 = LoadU32LEPtr(p, 28)
+			let m8 = LoadU32LEPtr(p, 32)
+			let m9 = LoadU32LEPtr(p, 36)
+			let m10 = LoadU32LEPtr(p, 40)
+			let m11 = LoadU32LEPtr(p, 44)
+			let m12 = LoadU32LEPtr(p, 48)
+			let m13 = LoadU32LEPtr(p, 52)
+			let m14 = LoadU32LEPtr(p, 56)
+			let m15 = LoadU32LEPtr(p, 60)
+
+			var s0 = cv0
+			var s1 = cv1
+			var s2 = cv2
+			var s3 = cv3
+			var s4 = cv4
+			var s5 = cv5
+			var s6 = cv6
+			var s7 = cv7
+			var s8 = 0x6A09E667u32
+			var s9 = 0xBB67AE85u32
+			var s10 = 0x3C6EF372u32
+			var s11 = 0xA54FF53Au32
+			var s12 = ctrLo
+			var s13 = ctrHi
+			var s14 = 64u32
+			var s15 = baseFlags
+			if blk == 0 {
+				s15 |= CHUNK_START
+			}
+			if blk == 15 {
+				s15 |= CHUNK_END | lastBlockExtraFlags
+			}
+
+			// Round 0
+			s0 = s0 + s4 + m0
+			s12 ^= s0
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s0 = s0 + s4 + m1
+			s12 ^= s0
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			s1 = s1 + s5 + m2
+			s13 ^= s1
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s1 = s1 + s5 + m3
+			s13 ^= s1
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s2 = s2 + s6 + m4
+			s14 ^= s2
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s2 = s2 + s6 + m5
+			s14 ^= s2
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s3 = s3 + s7 + m6
+			s15 ^= s3
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s3 = s3 + s7 + m7
+			s15 ^= s3
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s0 = s0 + s5 + m8
+			s15 ^= s0
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s0 = s0 + s5 + m9
+			s15 ^= s0
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s1 = s1 + s6 + m10
+			s12 ^= s1
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s1 = s1 + s6 + m11
+			s12 ^= s1
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s2 = s2 + s7 + m12
+			s13 ^= s2
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s2 = s2 + s7 + m13
+			s13 ^= s2
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s3 = s3 + s4 + m14
+			s14 ^= s3
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s3 = s3 + s4 + m15
+			s14 ^= s3
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			// Round 1
+			s0 = s0 + s4 + m2
+			s12 ^= s0
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s0 = s0 + s4 + m6
+			s12 ^= s0
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			s1 = s1 + s5 + m3
+			s13 ^= s1
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s1 = s1 + s5 + m10
+			s13 ^= s1
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s2 = s2 + s6 + m7
+			s14 ^= s2
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s2 = s2 + s6 + m0
+			s14 ^= s2
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s3 = s3 + s7 + m4
+			s15 ^= s3
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s3 = s3 + s7 + m13
+			s15 ^= s3
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s0 = s0 + s5 + m1
+			s15 ^= s0
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s0 = s0 + s5 + m11
+			s15 ^= s0
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s1 = s1 + s6 + m12
+			s12 ^= s1
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s1 = s1 + s6 + m5
+			s12 ^= s1
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s2 = s2 + s7 + m9
+			s13 ^= s2
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s2 = s2 + s7 + m14
+			s13 ^= s2
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s3 = s3 + s4 + m15
+			s14 ^= s3
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s3 = s3 + s4 + m8
+			s14 ^= s3
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			// Round 2
+			s0 = s0 + s4 + m3
+			s12 ^= s0
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s0 = s0 + s4 + m4
+			s12 ^= s0
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			s1 = s1 + s5 + m10
+			s13 ^= s1
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s1 = s1 + s5 + m12
+			s13 ^= s1
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s2 = s2 + s6 + m13
+			s14 ^= s2
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s2 = s2 + s6 + m2
+			s14 ^= s2
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s3 = s3 + s7 + m7
+			s15 ^= s3
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s3 = s3 + s7 + m14
+			s15 ^= s3
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s0 = s0 + s5 + m6
+			s15 ^= s0
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s0 = s0 + s5 + m5
+			s15 ^= s0
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s1 = s1 + s6 + m9
+			s12 ^= s1
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s1 = s1 + s6 + m0
+			s12 ^= s1
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s2 = s2 + s7 + m11
+			s13 ^= s2
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s2 = s2 + s7 + m15
+			s13 ^= s2
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s3 = s3 + s4 + m8
+			s14 ^= s3
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s3 = s3 + s4 + m1
+			s14 ^= s3
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			// Round 3
+			s0 = s0 + s4 + m10
+			s12 ^= s0
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s0 = s0 + s4 + m7
+			s12 ^= s0
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			s1 = s1 + s5 + m12
+			s13 ^= s1
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s1 = s1 + s5 + m9
+			s13 ^= s1
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s2 = s2 + s6 + m14
+			s14 ^= s2
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s2 = s2 + s6 + m3
+			s14 ^= s2
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s3 = s3 + s7 + m13
+			s15 ^= s3
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s3 = s3 + s7 + m15
+			s15 ^= s3
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s0 = s0 + s5 + m4
+			s15 ^= s0
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s0 = s0 + s5 + m0
+			s15 ^= s0
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s1 = s1 + s6 + m11
+			s12 ^= s1
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s1 = s1 + s6 + m2
+			s12 ^= s1
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s2 = s2 + s7 + m5
+			s13 ^= s2
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s2 = s2 + s7 + m8
+			s13 ^= s2
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s3 = s3 + s4 + m1
+			s14 ^= s3
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s3 = s3 + s4 + m6
+			s14 ^= s3
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			// Round 4
+			s0 = s0 + s4 + m12
+			s12 ^= s0
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s0 = s0 + s4 + m13
+			s12 ^= s0
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			s1 = s1 + s5 + m9
+			s13 ^= s1
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s1 = s1 + s5 + m11
+			s13 ^= s1
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s2 = s2 + s6 + m15
+			s14 ^= s2
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s2 = s2 + s6 + m10
+			s14 ^= s2
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s3 = s3 + s7 + m14
+			s15 ^= s3
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s3 = s3 + s7 + m8
+			s15 ^= s3
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s0 = s0 + s5 + m7
+			s15 ^= s0
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s0 = s0 + s5 + m2
+			s15 ^= s0
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s1 = s1 + s6 + m5
+			s12 ^= s1
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s1 = s1 + s6 + m3
+			s12 ^= s1
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s2 = s2 + s7 + m0
+			s13 ^= s2
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s2 = s2 + s7 + m1
+			s13 ^= s2
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s3 = s3 + s4 + m6
+			s14 ^= s3
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s3 = s3 + s4 + m4
+			s14 ^= s3
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			// Round 5
+			s0 = s0 + s4 + m9
+			s12 ^= s0
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s0 = s0 + s4 + m14
+			s12 ^= s0
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			s1 = s1 + s5 + m11
+			s13 ^= s1
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s1 = s1 + s5 + m5
+			s13 ^= s1
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s2 = s2 + s6 + m8
+			s14 ^= s2
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s2 = s2 + s6 + m12
+			s14 ^= s2
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s3 = s3 + s7 + m15
+			s15 ^= s3
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s3 = s3 + s7 + m1
+			s15 ^= s3
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s0 = s0 + s5 + m13
+			s15 ^= s0
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s0 = s0 + s5 + m3
+			s15 ^= s0
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s1 = s1 + s6 + m0
+			s12 ^= s1
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s1 = s1 + s6 + m10
+			s12 ^= s1
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s2 = s2 + s7 + m2
+			s13 ^= s2
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s2 = s2 + s7 + m6
+			s13 ^= s2
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s3 = s3 + s4 + m4
+			s14 ^= s3
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s3 = s3 + s4 + m7
+			s14 ^= s3
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			// Round 6
+			s0 = s0 + s4 + m11
+			s12 ^= s0
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s0 = s0 + s4 + m15
+			s12 ^= s0
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s8 += s12
+			s4 ^= s8
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+			s1 = s1 + s5 + m5
+			s13 ^= s1
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s1 = s1 + s5 + m0
+			s13 ^= s1
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s9 += s13
+			s5 ^= s9
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s2 = s2 + s6 + m1
+			s14 ^= s2
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s2 = s2 + s6 + m9
+			s14 ^= s2
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s10 += s14
+			s6 ^= s10
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s3 = s3 + s7 + m8
+			s15 ^= s3
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s3 = s3 + s7 + m6
+			s15 ^= s3
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s11 += s15
+			s7 ^= s11
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s0 = s0 + s5 + m14
+			s15 ^= s0
+			s15 = (s15 >> 16u32) | (s15 << 16u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 12u32) | (s5 << 20u32)
+			s0 = s0 + s5 + m10
+			s15 ^= s0
+			s15 = (s15 >> 8u32) | (s15 << 24u32)
+			s10 += s15
+			s5 ^= s10
+			s5 = (s5 >> 7u32) | (s5 << 25u32)
+			s1 = s1 + s6 + m2
+			s12 ^= s1
+			s12 = (s12 >> 16u32) | (s12 << 16u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 12u32) | (s6 << 20u32)
+			s1 = s1 + s6 + m12
+			s12 ^= s1
+			s12 = (s12 >> 8u32) | (s12 << 24u32)
+			s11 += s12
+			s6 ^= s11
+			s6 = (s6 >> 7u32) | (s6 << 25u32)
+			s2 = s2 + s7 + m3
+			s13 ^= s2
+			s13 = (s13 >> 16u32) | (s13 << 16u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 12u32) | (s7 << 20u32)
+			s2 = s2 + s7 + m4
+			s13 ^= s2
+			s13 = (s13 >> 8u32) | (s13 << 24u32)
+			s8 += s13
+			s7 ^= s8
+			s7 = (s7 >> 7u32) | (s7 << 25u32)
+			s3 = s3 + s4 + m7
+			s14 ^= s3
+			s14 = (s14 >> 16u32) | (s14 << 16u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 12u32) | (s4 << 20u32)
+			s3 = s3 + s4 + m13
+			s14 ^= s3
+			s14 = (s14 >> 8u32) | (s14 << 24u32)
+			s9 += s14
+			s4 ^= s9
+			s4 = (s4 >> 7u32) | (s4 << 25u32)
+
+			cv0 = s0 ^ s8
+			cv1 = s1 ^ s9
+			cv2 = s2 ^ s10
+			cv3 = s3 ^ s11
+			cv4 = s4 ^ s12
+			cv5 = s5 ^ s13
+			cv6 = s6 ^ s14
+			cv7 = s7 ^ s15
+			blk += 1
+		}
+	}
+	[cv0, cv1, cv2, cv3, cv4, cv5, cv6, cv7]
+}
+
+/// Compresses a single-chunk input (`0 <= data.Len() <= 1024`) directly into a 32-byte digest,
+/// avoiding `Hasher` stack zeroing of the 54-deep `cvStack`.
+fun HashSingleChunk(keyWords: Array[U32, 8], data: Slice[U8], flags: U32) -> Array[U8, 32] {
+	let total = data.Len()
+	if total == CHUNK_LEN {
+		fixed (data) {
+			// SAFETY: `total == 1024` and `data` is pinned by `fixed`.
+			unsafe {
+				return WordsToBytes32(CompressFullChunkPtr(keyWords, data.AsPtr(), 0u64, flags, ROOT))
+			}
+		}
+	}
+	var cv = keyWords
+	var off: I64 = 0
+	var blocksCompressed: U8 = 0u8
+	fixed (data) {
+		// SAFETY: `total - off > BLOCK_LEN` guarantees full 64-byte reads are in-bounds without overflow.
+		unsafe {
+			let basePtr = data.AsPtr()
+			for total - off > BLOCK_LEN {
+				let startFlag = if blocksCompressed == 0u8 {
+					CHUNK_START
+				} else {
+					0u32
+				}
+				let p = basePtr + off
+				let words: Array[U32, 16] = [
+					LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
+					LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24),
+					LoadU32LEPtr(p, 28), LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36),
+					LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44), LoadU32LEPtr(p, 48),
+					LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
+				]
+				cv = First8Words(CompressWords(cv, words, 0u64, 64u32, flags | startFlag))
+				blocksCompressed += 1u8
+				off += BLOCK_LEN
+			}
+			let rem = total - off
+			let startFlag = if blocksCompressed == 0u8 {
+				CHUNK_START
+			} else {
+				0u32
+			}
+			let endFlags = flags | startFlag | CHUNK_END | ROOT
+			if rem == BLOCK_LEN {
+				let p = basePtr + off
+				let words: Array[U32, 16] = [
+					LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
+					LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24),
+					LoadU32LEPtr(p, 28), LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36),
+					LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44), LoadU32LEPtr(p, 48),
+					LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
+				]
+				return WordsToBytes32(First8Words(CompressWords(cv, words, 0u64, 64u32, endFlags)))
+			}
+			let tail: Array[U8, 64] = Array.Zero()
+			if rem > 0 {
+				mem.Copy(tail.AsPtr(), basePtr + off, rem)
+			}
+			return WordsToBytes32(First8Words(CompressWords(cv, WordsFromBlock64(tail), 0u64, rem as U32, endFlags)))
+		}
+	}
 }
 
 /// Compresses a 64-byte block array using the BLAKE3 compression function.

@@ -234,3 +234,50 @@ fun TestSs2022SessionSubkeyDeriveKey(t: ^testing.Test) {
 		"374fca03e4dae7f998fd7e59c1edfcc8e3197f4db1c19ca1671be3b66a92ddda1b48ddb42b7ca91499a768de3fac3aa27f78360b9970878053418436f5f941aa",
 	)
 }
+
+@Test
+fun TestXofSeekAndLargeStreamingSplitParity(t: ^testing.Test) {
+	// Verify OutputReader.Seek matches sequential XOF output at arbitrary offsets (0, mid-block, multi-block, backwards).
+	let in1025 = MakeTestInput(1025)
+	var h = Hasher.New()
+	h.Update(in1025.AsSlice())
+	let full: Array[U8, 256] = Array.Zero()
+	h.FinalizeInto(full.AsSlice())
+
+	var r = h.FinalizeXof()
+	let offsets: List[I64] = [0, 1, 31, 63, 64, 65, 100, 128, 191, 200, 17]
+	var oi: I64 = 0
+	for oi < offsets.Len() {
+		let off = offsets[oi]
+		let span = if 256 - off > 53 { 53 } else { 256 - off }
+		let buf = List[U8].WithCapacity(span)
+		var k: I64 = 0
+		for k < span {
+			buf.Push(0u8)
+			k += 1
+		}
+		r.Seek(off as U64)
+		r.Fill(buf.AsSlice())
+		t.Equal(BytesToHex(buf.AsSlice()), BytesToHex(full.AsSlice()[off..off + span]))
+		oi += 1
+	}
+
+	// Verify 64KB one-shot matches uneven multi-chunk streaming splits (crossing 1KB & 4KB boundaries).
+	let big = MakeTestInput(65536)
+	let bigSl = big.AsSlice()
+	let oneshot = Hash(bigSl)
+	var hs = Hasher.New()
+	var pos: I64 = 0
+	var step: I64 = 7
+	for pos < bigSl.Len() {
+		let end = if pos + step < bigSl.Len() {
+			pos + step
+		} else {
+			bigSl.Len()
+		}
+		hs.Update(bigSl[pos..end])
+		pos = end
+		step = (step * 19 + 11) % 3079 + 1
+	}
+	t.Equal(BytesToHex(hs.Finalize().AsSlice()), BytesToHex(oneshot.AsSlice()))
+}
