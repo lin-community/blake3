@@ -452,3 +452,120 @@ fun TestHashMany4AndSimdSubtreeBoundaryParity(t: ^testing.Test) {
 		si += 1
 	}
 }
+
+@Test
+fun TestXof4WaySimdParityAndCounterWraparound(t: ^testing.Test) {
+	let key = OfficialKey()
+	let msg = MakeTestInput(1500)
+	let msl = msg.AsSlice()
+
+	// Helper: compare large Fill (hitting 4-way 256B SIMD XOF) against 63-byte chunked Fill (pure scalar tail path).
+	let sizes: List[I64] = [255, 256, 257, 512, 768, 1024, 1500, 4096]
+	var si: I64 = 0
+	for si < sizes.Len() {
+		let outLen = sizes[si]
+		var hPlain = Hasher.New()
+		hPlain.Update(msl)
+		var hKeyed = Hasher.NewKeyed(key)
+		hKeyed.Update(msl)
+		var hKdf = Hasher.NewDeriveKey(OFFICIAL_CTX_STR)
+		hKdf.Update(msl)
+
+		let fastPlain = List[U8].WithCapacity(outLen)
+		let refPlain = List[U8].WithCapacity(outLen)
+		let fastKeyed = List[U8].WithCapacity(outLen)
+		let refKeyed = List[U8].WithCapacity(outLen)
+		let fastKdf = List[U8].WithCapacity(outLen)
+		let refKdf = List[U8].WithCapacity(outLen)
+		var k: I64 = 0
+		for k < outLen {
+			fastPlain.Push(0u8)
+			refPlain.Push(0u8)
+			fastKeyed.Push(0u8)
+			refKeyed.Push(0u8)
+			fastKdf.Push(0u8)
+			refKdf.Push(0u8)
+			k += 1
+		}
+
+		hPlain.FinalizeInto(fastPlain.AsSlice())
+		hKeyed.FinalizeInto(fastKeyed.AsSlice())
+		hKdf.FinalizeInto(fastKdf.AsSlice())
+
+		// Scalar reference: fill in 37-byte pieces (never triggers >= 256B aligned quad SIMD).
+		var rP = hPlain.FinalizeXof()
+		var rK = hKeyed.FinalizeXof()
+		var rD = hKdf.FinalizeXof()
+		var off: I64 = 0
+		for off < outLen {
+			let end = if off + 37 < outLen { off + 37 } else { outLen }
+			rP.Fill(refPlain.AsSlice()[off..end])
+			rK.Fill(refKeyed.AsSlice()[off..end])
+			rD.Fill(refKdf.AsSlice()[off..end])
+			off = end
+		}
+
+		t.Equal(BytesToHex(fastPlain.AsSlice()), BytesToHex(refPlain.AsSlice()))
+		t.Equal(BytesToHex(fastKeyed.AsSlice()), BytesToHex(refKeyed.AsSlice()))
+		t.Equal(BytesToHex(fastKdf.AsSlice()), BytesToHex(refKdf.AsSlice()))
+		si += 1
+	}
+
+	// Unaligned Seek(13) followed by 1024-byte Fill (partial prefix -> 4-way SIMD quads -> partial suffix).
+	var hSeek = Hasher.New()
+	hSeek.Update(msl)
+	let full2048: Array[U8, 2048] = Array.Zero()
+	hSeek.FinalizeInto(full2048.AsSlice())
+	var rSeek = hSeek.FinalizeXof()
+	let sliceOut: Array[U8, 1024] = Array.Zero()
+	rSeek.Seek(13u64)
+	rSeek.Fill(sliceOut.AsSlice())
+	t.Equal(BytesToHex(sliceOut.AsSlice()), BytesToHex(full2048.AsSlice()[13..1037]))
+
+	// 64-bit output block counter wraparound across 0xFFFFFFFF -> 0x100000000 in 4-way XOF SIMD.
+	let wrapBaseBlock: U64 = 0xFFFFFFFEu64
+	var rWrapFast = hSeek.FinalizeXof()
+	var rWrapSlow = hSeek.FinalizeXof()
+	rWrapFast.Seek(wrapBaseBlock << 6u64)
+	rWrapSlow.Seek(wrapBaseBlock << 6u64)
+	let wrapFast: Array[U8, 512] = Array.Zero()
+	let wrapSlow: Array[U8, 512] = Array.Zero()
+	rWrapFast.Fill(wrapFast.AsSlice())
+	var wo: I64 = 0
+	for wo < 512 {
+		let wend = if wo + 41 < 512 { wo + 41 } else { 512 }
+		rWrapSlow.Fill(wrapSlow.AsSlice()[wo..wend])
+		wo = wend
+	}
+	t.Equal(BytesToHex(wrapFast.AsSlice()), BytesToHex(wrapSlow.AsSlice()))
+}
+
+@Test
+fun TestMulti16KbSubtreeParity(t: ^testing.Test) {
+	let key = OfficialKey()
+	// Exercise exact multiples of 16 KiB (including stackLen > 0 final 16 KiB subtree path).
+	let sizes: List[I64] = [16384, 32768, 49152, 65536, 81920, 98304]
+	var si: I64 = 0
+	for si < sizes.Len() {
+		let n = sizes[si]
+		let data = MakeTestInput(n)
+		let dsl = data.AsSlice()
+
+		var hScalar = Hasher.New()
+		var hKeyScalar = Hasher.NewKeyed(key)
+		var hDkScalar = Hasher.NewDeriveKey(OFFICIAL_CTX_STR)
+		var off: I64 = 0
+		for off < n {
+			let end = if off + 512 < n { off + 512 } else { n }
+			hScalar.Update(dsl[off..end])
+			hKeyScalar.Update(dsl[off..end])
+			hDkScalar.Update(dsl[off..end])
+			off = end
+		}
+
+		t.Equal(BytesToHex(Hash(dsl).AsSlice()), BytesToHex(hScalar.Finalize().AsSlice()))
+		t.Equal(BytesToHex(KeyedHash(key, dsl).AsSlice()), BytesToHex(hKeyScalar.Finalize().AsSlice()))
+		t.Equal(BytesToHex(DeriveKey(OFFICIAL_CTX_STR, dsl).AsSlice()), BytesToHex(hDkScalar.Finalize().AsSlice()))
+		si += 1
+	}
+}

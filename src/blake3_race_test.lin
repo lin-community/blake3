@@ -1,0 +1,64 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.OS != .Wasi && BuildTarget.ARCH != .Js)
+
+import std.testing
+
+@Test
+fun TestConcurrentHashKeyedKdfAndXof(t: ^testing.Test) {
+	let data64 = MakeTestInput(64)
+	let data1k = MakeTestInput(1024)
+	let data64k = MakeTestInput(65536)
+	let key = OfficialKey()
+
+	let exp64 = BytesToHex(Hash(data64.AsSlice()).AsSlice())
+	let exp1k = BytesToHex(Hash(data1k.AsSlice()).AsSlice())
+	let exp64k = BytesToHex(Hash(data64k.AsSlice()).AsSlice())
+	let expMac = BytesToHex(KeyedHash(key, data64k.AsSlice()).AsSlice())
+	let expKdf = BytesToHex(DeriveKey(OFFICIAL_CTX_STR, data64.AsSlice()).AsSlice())
+
+	let refXof: Array[U8, 1024] = Array.Zero()
+	var hRef = Hasher.New()
+	hRef.Update(data1k.AsSlice())
+	hRef.FinalizeInto(refXof.AsSlice())
+	let expXof = BytesToHex(refXof.AsSlice())
+
+	let tasks: List[Task[I64]] = []
+	var worker: I64 = 0
+	for worker < 4 {
+		tasks.Push(spawn {
+			var fails: I64 = 0
+			var iter: I64 = 0
+			for iter < 4 {
+				if BytesToHex(Hash(data64.AsSlice()).AsSlice()) != exp64 {
+					fails += 1
+				}
+				if BytesToHex(Hash(data1k.AsSlice()).AsSlice()) != exp1k {
+					fails += 1
+				}
+				if BytesToHex(Hash(data64k.AsSlice()).AsSlice()) != exp64k {
+					fails += 1
+				}
+				if BytesToHex(KeyedHash(key, data64k.AsSlice()).AsSlice()) != expMac {
+					fails += 1
+				}
+				if BytesToHex(DeriveKey(OFFICIAL_CTX_STR, data64.AsSlice()).AsSlice()) != expKdf {
+					fails += 1
+				}
+				let xofOut: Array[U8, 1024] = Array.Zero()
+				var h = Hasher.New()
+				h.Update(data1k.AsSlice())
+				h.FinalizeInto(xofOut.AsSlice())
+				if BytesToHex(xofOut.AsSlice()) != expXof {
+					fails += 1
+				}
+				iter += 1
+			}
+			fails
+		})
+		worker += 1
+	}
+	var totalFails: I64 = 0
+	for task in tasks {
+		totalFails += task.Join()
+	}
+	t.Equal(totalFails, 0)
+}

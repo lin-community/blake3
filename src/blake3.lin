@@ -9,6 +9,7 @@ fun ZeroizeU8Slice(buf: Slice[U8]) {
 	if n <= 0 {
 		return
 	}
+	// SAFETY: `buf` is pinned by `fixed(buf)` and `i < n == buf.Len()`.
 	unsafe {
 		fixed (buf) {
 			let p = buf.AsPtr()
@@ -23,6 +24,7 @@ fun ZeroizeU8Slice(buf: Slice[U8]) {
 
 @Inline
 fun ZeroizeU32Arr8(var arr: Array[U32, 8]) {
+	// SAFETY: `arr` is a fixed 8-word array; all writes are in `0..8`.
 	unsafe {
 		let p = arr.AsPtr()
 		var i: I64 = 0
@@ -35,6 +37,7 @@ fun ZeroizeU32Arr8(var arr: Array[U32, 8]) {
 
 @Inline
 fun ZeroizeU32Arr16(var arr: Array[U32, 16]) {
+	// SAFETY: `arr` is a fixed 16-word array; all writes are in `0..16`.
 	unsafe {
 		let p = arr.AsPtr()
 		var i: I64 = 0
@@ -128,6 +131,21 @@ def OutputReader {
 				let dst = out.AsPtr()
 				for written < total {
 					let remain = total - written
+					if !self.hasCurrentBlock && self.byteOffset == 0 && remain >= BLOCK_LEN * 4 {
+						let numQuads = remain / (BLOCK_LEN * 4)
+						Compress4XofBlocksPtr(
+							self.inputChainingValue,
+							self.blockWords,
+							self.outputBlockIndex,
+							self.blockLen,
+							self.flags | ROOT,
+							dst + written,
+							numQuads,
+						)
+						written += numQuads * (BLOCK_LEN * 4)
+						self.outputBlockIndex += (numQuads * 4) as U64
+						continue
+					}
 					if !self.hasCurrentBlock && self.byteOffset == 0 && remain >= BLOCK_LEN {
 						let words = CompressWords(
 							self.inputChainingValue,
@@ -236,16 +254,13 @@ def ChunkState {
 
 					if self.blockLen == 0 && end - off > BLOCK_LEN {
 						let blockFlags = self.flags | self.StartFlag()
-						let p = basePtr + off
-						let words: Array[U32, 16] = [
-							LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8),
-							LoadU32LEPtr(p, 12), LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20),
-							LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28), LoadU32LEPtr(p, 32),
-							LoadU32LEPtr(p, 36), LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44),
-							LoadU32LEPtr(p, 48), LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56),
-							LoadU32LEPtr(p, 60),
-						]
-						self.chainingValue = First8Words(CompressWords(self.chainingValue, words, self.chunkCounter, BLOCK_LEN as U32, blockFlags))
+						self.chainingValue = CompressBlockBytesCvPtr(
+							self.chainingValue,
+							basePtr + off,
+							self.chunkCounter,
+							BLOCK_LEN as U32,
+							blockFlags,
+						)
 						self.blocksCompressed += 1u8
 						off += BLOCK_LEN
 						continue
@@ -342,18 +357,20 @@ def Hasher {
 	/// Creates a new BLAKE3 key derivation hasher for the given context string.
 	pub fun NewDeriveKey(context: String) -> Hasher {
 		let ctxBytes = context.Bytes()
-		let ctxKey = if ctxBytes.Len() <= CHUNK_LEN {
-			HashSingleChunk(IV, ctxBytes, DERIVE_KEY_CONTEXT)
+		var kw = if ctxBytes.Len() <= CHUNK_LEN {
+			HashSingleChunkWords(IV, ctxBytes, DERIVE_KEY_CONTEXT)
 		} else {
 			var ctxHasher = Hasher.NewInternal(IV, DERIVE_KEY_CONTEXT)
 			ctxHasher.Update(ctxBytes)
 			let k = ctxHasher.Finalize()
 			ctxHasher.Zeroize()
-			k
+			let w = WordsFromKeyBytes(k)
+			ZeroizeU8Slice(k.AsSlice())
+			w
 		}
-		let kw = WordsFromKeyBytes(ctxKey)
-		ZeroizeU8Slice(ctxKey.AsSlice())
-		Hasher.NewInternal(kw, DERIVE_KEY_MATERIAL)
+		let h = Hasher.NewInternal(kw, DERIVE_KEY_MATERIAL)
+		ZeroizeU32Arr8(var kw)
+		h
 	}
 
 	fun PushStack(var self, cv: Array[U32, 8]) {
@@ -500,6 +517,7 @@ unsafe fun CompressPartialChunkCvPtr(
 	var cv = keyWords
 	var off: I64 = 0
 	var blocksCompressed: U8 = 0u8
+	// SAFETY: Caller guarantees `basePtr[0..len]` is valid and pinned.
 	unsafe {
 		for len - off > BLOCK_LEN {
 			let startFlag = if blocksCompressed == 0u8 {
@@ -507,14 +525,7 @@ unsafe fun CompressPartialChunkCvPtr(
 			} else {
 				0u32
 			}
-			let p = basePtr + off
-			let words: Array[U32, 16] = [
-				LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
-				LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28),
-				LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36), LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44),
-				LoadU32LEPtr(p, 48), LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
-			]
-			cv = First8Words(CompressWords(cv, words, counter, 64u32, flags | startFlag))
+			cv = CompressBlockBytesCvPtr(cv, basePtr + off, counter, 64u32, flags | startFlag)
 			blocksCompressed += 1u8
 			off += BLOCK_LEN
 		}
@@ -526,20 +537,22 @@ unsafe fun CompressPartialChunkCvPtr(
 		}
 		let endFlags = flags | startFlag | CHUNK_END
 		if rem == BLOCK_LEN {
-			let p = basePtr + off
-			let words: Array[U32, 16] = [
-				LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
-				LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28),
-				LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36), LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44),
-				LoadU32LEPtr(p, 48), LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
-			]
-			return First8Words(CompressWords(cv, words, counter, 64u32, endFlags))
+			return CompressBlockBytesCvPtr(cv, basePtr + off, counter, 64u32, endFlags)
 		}
 		let tail: Array[U8, 64] = Array.Zero()
 		if rem > 0 {
 			mem.Copy(tail.AsPtr(), basePtr + off, rem)
 		}
-		First8Words(CompressWords(cv, WordsFromBlock64(tail), counter, rem as U32, endFlags))
+		let outCv = CompressBlockBytesCvPtr(cv, tail.AsPtr(), counter, rem as U32, endFlags)
+		if flags != 0u32 {
+			var zi: I64 = 0
+			let tp = tail.AsPtr()
+			for zi < 64 {
+				mem.VolatileWrite[U8](tp + zi, 0u8)
+				zi += 1
+			}
+		}
+		outCv
 	}
 }
 
@@ -559,8 +572,10 @@ fun HashMultiChunk(keyWords: Array[U32, 8], data: Slice[U8], flags: U32) -> Arra
 		unsafe {
 			let basePtr = data.AsPtr()
 
-			// Process aligned 16-chunk (16 KiB) subtrees strictly before the end of input:
-			// 4x HashMany4Ptr + 3x ParentCv4Ptr reduces 16 chunks to 1 subtree CV.
+			// Process aligned 16-chunk (16 KiB) subtrees:
+			// 4x HashMany4IntoPtr + 3x ParentCv4IntoPtr reduces 16 chunks to 1 subtree CV.
+			// When `total - off == 16 KiB` and `stackLen > 0`, this is the final right-hand
+			// 16-chunk subtree (not the root itself), so it can also use `CompressSubtree16Ptr`.
 			for total - off > CHUNK_LEN * 16 {
 				var cv16 = CompressSubtree16Ptr(keyWords, basePtr + off, chunkCounter, flags)
 				chunkCounter += 16u64
@@ -575,6 +590,12 @@ fun HashMultiChunk(keyWords: Array[U32, 8], data: Slice[U8], flags: U32) -> Arra
 				if stackLen > maxStack {
 					maxStack = stackLen
 				}
+				off += CHUNK_LEN * 16
+			}
+
+			if total - off == CHUNK_LEN * 16 && stackLen > 0 {
+				lastCv = CompressSubtree16Ptr(keyWords, basePtr + off, chunkCounter, flags)
+				chunkCounter += 16u64
 				off += CHUNK_LEN * 16
 			}
 
@@ -640,7 +661,7 @@ fun HashMultiChunk(keyWords: Array[U32, 8], data: Slice[U8], flags: U32) -> Arra
 		lastCv = ParentCv(cvStack[stackLen], lastCv, keyWords, flags)
 	}
 	let rootWords = ParentBlockWords(cvStack[0], lastCv)
-	let out = WordsToBytes32(First8Words(CompressWords(keyWords, rootWords, 0u64, BLOCK_LEN as U32, flags | PARENT | ROOT)))
+	let out = WordsToBytes32(CompressWordsCv(keyWords, rootWords, 0u64, BLOCK_LEN as U32, flags | PARENT | ROOT))
 
 	if flags != 0u32 {
 		var i: I64 = 0
@@ -705,13 +726,14 @@ pub fun VerifyMac(key: Array[U8, 32], data: Slice[U8], expectedTag: Slice[U8]) -
 /// Derives a 32-byte subkey using BLAKE3 key derivation mode.
 pub fun DeriveKey(context: String, keyMaterial: Slice[U8]) -> Array[U8, 32] {
 	let ctxBytes = context.Bytes()
-	let ctxKey = if ctxBytes.Len() <= CHUNK_LEN {
-		HashSingleChunk(IV, ctxBytes, DERIVE_KEY_CONTEXT)
+	var kw = if ctxBytes.Len() <= CHUNK_LEN {
+		HashSingleChunkWords(IV, ctxBytes, DERIVE_KEY_CONTEXT)
 	} else {
-		HashMultiChunk(IV, ctxBytes, DERIVE_KEY_CONTEXT)
+		let ctxKey = HashMultiChunk(IV, ctxBytes, DERIVE_KEY_CONTEXT)
+		let w = WordsFromKeyBytes(ctxKey)
+		ZeroizeU8Slice(ctxKey.AsSlice())
+		w
 	}
-	var kw = WordsFromKeyBytes(ctxKey)
-	ZeroizeU8Slice(ctxKey.AsSlice())
 	let out = if keyMaterial.Len() <= CHUNK_LEN {
 		HashSingleChunk(kw, keyMaterial, DERIVE_KEY_MATERIAL)
 	} else {
