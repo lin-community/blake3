@@ -1,6 +1,65 @@
 //! Pure-Lin BLAKE3 cryptographic hash, keyed hash (MAC), XOF, and KDF.
 @file:NoGC
 
+import core.mem
+
+@Inline
+fun ZeroizeU8Slice(buf: Slice[U8]) {
+	let n = buf.Len()
+	if n <= 0 {
+		return
+	}
+	unsafe {
+		fixed (buf) {
+			let p = buf.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				mem.VolatileWrite[U8](p + i, 0u8)
+				i += 1
+			}
+		}
+	}
+}
+
+@Inline
+fun ZeroizeU32Arr8(var arr: Array[U32, 8]) {
+	unsafe {
+		let p = arr.AsPtr()
+		var i: I64 = 0
+		for i < 8 {
+			mem.VolatileWrite[U32](p + i, 0u32)
+			i += 1
+		}
+	}
+}
+
+@Inline
+fun ZeroizeU32Arr16(var arr: Array[U32, 16]) {
+	unsafe {
+		let p = arr.AsPtr()
+		var i: I64 = 0
+		for i < 16 {
+			mem.VolatileWrite[U32](p + i, 0u32)
+			i += 1
+		}
+	}
+}
+
+@Inline
+fun ConstantTimeEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var diff: U8 = 0u8
+	var i: I64 = 0
+	for i < n {
+		diff |= a[i] ^ b[i]
+		i += 1
+	}
+	diff == 0u8
+}
+
 struct Output {
 	inputChainingValue: Array[U32, 8]
 	blockWords: Array[U32, 16]
@@ -109,6 +168,19 @@ def OutputReader {
 				}
 			}
 		}
+	}
+
+	/// Securely overwrites all internal chaining, block, and buffered output bytes with zeros
+	/// using volatile stores (important when used for keyed MAC or KDF outputs).
+	pub fun Zeroize(var self) {
+		ZeroizeU32Arr8(var self.inputChainingValue)
+		ZeroizeU32Arr16(var self.blockWords)
+		ZeroizeU8Slice(self.currentBlock.AsSlice())
+		self.blockLen = 0u32
+		self.flags = 0u32
+		self.outputBlockIndex = 0u64
+		self.byteOffset = 0
+		self.hasCurrentBlock = false
 	}
 }
 
@@ -250,6 +322,23 @@ def Hasher {
 		Hasher.NewInternal(WordsFromKeyBytes(key), KEYED_HASH)
 	}
 
+	/// Creates a new keyed BLAKE3 hasher (MAC mode) from a key slice, returning
+	/// `Blake3ErrorKind.InvalidKeyLength` if `key.Len() != 32`.
+	pub fun NewKeyedSlice(key: Slice[U8]) -> Hasher ! Blake3Error {
+		if key.Len() != KEY_LEN {
+			return .Err(Blake3Error.New(.InvalidKeyLength, "blake3: keyed hash requires a 32-byte key"))
+		}
+		var arr: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < KEY_LEN {
+			arr[i] = key[i]
+			i += 1
+		}
+		let kw = WordsFromKeyBytes(arr)
+		ZeroizeU8Slice(arr.AsSlice())
+		.Ok(Hasher.NewInternal(kw, KEYED_HASH))
+	}
+
 	/// Creates a new BLAKE3 key derivation hasher for the given context string.
 	pub fun NewDeriveKey(context: String) -> Hasher {
 		let ctxBytes = context.Bytes()
@@ -258,9 +347,13 @@ def Hasher {
 		} else {
 			var ctxHasher = Hasher.NewInternal(IV, DERIVE_KEY_CONTEXT)
 			ctxHasher.Update(ctxBytes)
-			ctxHasher.Finalize()
+			let k = ctxHasher.Finalize()
+			ctxHasher.Zeroize()
+			k
 		}
-		Hasher.NewInternal(WordsFromKeyBytes(ctxKey), DERIVE_KEY_MATERIAL)
+		let kw = WordsFromKeyBytes(ctxKey)
+		ZeroizeU8Slice(ctxKey.AsSlice())
+		Hasher.NewInternal(kw, DERIVE_KEY_MATERIAL)
 	}
 
 	fun PushStack(var self, cv: Array[U32, 8]) {
@@ -353,6 +446,27 @@ def Hasher {
 		self.chunkState = ChunkState.New(self.keyWords, 0u64, self.flags)
 		self.cvStackLen = 0
 	}
+
+	/// Securely overwrites all key words, chunk buffers, and Merkle chaining values with zeros
+	/// using volatile stores so the compiler cannot elide clearing secret key/KDF material.
+	pub fun Zeroize(var self) {
+		ZeroizeU32Arr8(var self.keyWords)
+		ZeroizeU32Arr8(var self.chunkState.chainingValue)
+		ZeroizeU8Slice(self.chunkState.block.AsSlice())
+		self.chunkState.chunkCounter = 0u64
+		self.chunkState.blockLen = 0
+		self.chunkState.blocksCompressed = 0u8
+		self.chunkState.flags = 0u32
+		var i: I64 = 0
+		for i < MAX_DEPTH {
+			var cv = self.cvStack[i]
+			ZeroizeU32Arr8(var cv)
+			self.cvStack[i] = cv
+			i += 1
+		}
+		self.cvStackLen = 0
+		self.flags = 0u32
+	}
 }
 
 /// Computes the 32-byte BLAKE3 hash of `data`.
@@ -367,13 +481,38 @@ pub fun Hash(data: Slice[U8]) -> Array[U8, 32] {
 
 /// Computes the 32-byte keyed BLAKE3 hash (MAC) of `data` using a 32-byte `key`.
 pub fun KeyedHash(key: Array[U8, 32], data: Slice[U8]) -> Array[U8, 32] {
-	let kw = WordsFromKeyBytes(key)
+	var kw = WordsFromKeyBytes(key)
 	if data.Len() <= CHUNK_LEN {
-		return HashSingleChunk(kw, data, KEYED_HASH)
+		let out = HashSingleChunk(kw, data, KEYED_HASH)
+		ZeroizeU32Arr8(var kw)
+		return out
 	}
 	var h = Hasher.NewInternal(kw, KEYED_HASH)
+	ZeroizeU32Arr8(var kw)
 	h.Update(data)
-	h.Finalize()
+	let out = h.Finalize()
+	h.Zeroize()
+	out
+}
+
+/// Computes the 32-byte keyed BLAKE3 hash (MAC) from a slice `key`, validating `key.Len() == 32`.
+pub fun KeyedHashSlice(key: Slice[U8], data: Slice[U8]) -> Array[U8, 32] ! Blake3Error {
+	var h = try Hasher.NewKeyedSlice(key)
+	h.Update(data)
+	let out = h.Finalize()
+	h.Zeroize()
+	.Ok(out)
+}
+
+/// Verifies a 32-byte keyed BLAKE3 MAC tag in constant time (zero heap allocations).
+pub fun VerifyMac(key: Array[U8, 32], data: Slice[U8], expectedTag: Slice[U8]) -> Bool {
+	if expectedTag.Len() != OUT_LEN {
+		return false
+	}
+	let computed = KeyedHash(key, data)
+	let ok = ConstantTimeEq(computed.AsSlice(), expectedTag)
+	ZeroizeU8Slice(computed.AsSlice())
+	ok
 }
 
 /// Derives a 32-byte subkey using BLAKE3 key derivation mode.
@@ -384,13 +523,31 @@ pub fun DeriveKey(context: String, keyMaterial: Slice[U8]) -> Array[U8, 32] {
 	} else {
 		var ctxHasher = Hasher.NewInternal(IV, DERIVE_KEY_CONTEXT)
 		ctxHasher.Update(ctxBytes)
-		ctxHasher.Finalize()
+		let k = ctxHasher.Finalize()
+		ctxHasher.Zeroize()
+		k
 	}
-	let kw = WordsFromKeyBytes(ctxKey)
+	var kw = WordsFromKeyBytes(ctxKey)
+	ZeroizeU8Slice(ctxKey.AsSlice())
 	if keyMaterial.Len() <= CHUNK_LEN {
-		return HashSingleChunk(kw, keyMaterial, DERIVE_KEY_MATERIAL)
+		let out = HashSingleChunk(kw, keyMaterial, DERIVE_KEY_MATERIAL)
+		ZeroizeU32Arr8(var kw)
+		return out
 	}
 	var h = Hasher.NewInternal(kw, DERIVE_KEY_MATERIAL)
+	ZeroizeU32Arr8(var kw)
 	h.Update(keyMaterial)
-	h.Finalize()
+	let out = h.Finalize()
+	h.Zeroize()
+	out
+}
+
+/// Derives arbitrary-length subkey material directly into `out` using BLAKE3 KDF mode (zero-alloc).
+pub fun DeriveKeyInto(context: String, keyMaterial: Slice[U8], out: Slice[U8]) {
+	var h = Hasher.NewDeriveKey(context)
+	h.Update(keyMaterial)
+	var reader = h.FinalizeXof()
+	reader.Fill(out)
+	reader.Zeroize()
+	h.Zeroize()
 }

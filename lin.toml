@@ -1,6 +1,6 @@
 [package]
 name = "blake3"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.21.3"
 entry = "src"
 description = "Pure-Lin BLAKE3 cryptographic hash, keyed hash, XOF, and key derivation library with @NoGC compression."

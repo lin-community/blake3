@@ -281,3 +281,81 @@ fun TestXofSeekAndLargeStreamingSplitParity(t: ^testing.Test) {
 	}
 	t.Equal(BytesToHex(hs.Finalize().AsSlice()), BytesToHex(oneshot.AsSlice()))
 }
+
+@Test
+fun TestBoundaryVectorsLongContextKdfMacVerifyAndZeroize(t: ^testing.Test) {
+	// Cross-verified boundary lengths (1023, 2049, 4096) + 65536B extended XOF bytes [64..128]
+	AssertDigestEq(
+		t,
+		Hash(MakeTestInput(1023).AsSlice()),
+		"10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+	)
+	AssertDigestEq(
+		t,
+		Hash(MakeTestInput(2049).AsSlice()),
+		"5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+	)
+	AssertDigestEq(
+		t,
+		Hash(MakeTestInput(4096).AsSlice()),
+		"015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969",
+	)
+
+	let in64k = MakeTestInput(65536)
+	var h64k = Hasher.New()
+	h64k.Update(in64k.AsSlice())
+	let xof128: Array[U8, 128] = Array.Zero()
+	h64k.FinalizeInto(xof128.AsSlice())
+	t.Equal(
+		BytesToHex(xof128.AsSlice()[64..128]),
+		"290d110b7456dcb3cdccd0ae2f62e1c041264cbe2e6275a62881964a2d223ad57513a27e47745e64dd1a0f7e2510eaab2138cc875889ffd67979dfa6e2b8137e",
+	)
+
+	// Long context (> 1024B = 1500B 'A') + multi-chunk key material (3000B) -> 64-byte DeriveKeyInto
+	let ctxSb = StringBuilder.WithCapacity(1500)
+	var ci: I64 = 0
+	for ci < 1500 {
+		ctxSb.AppendByte(b'A')
+		ci += 1
+	}
+	let longCtx = ctxSb.Build()
+	let mat3000 = MakeTestInput(3000)
+	let dk64: Array[U8, 64] = Array.Zero()
+	DeriveKeyInto(longCtx, mat3000.AsSlice(), dk64.AsSlice())
+	t.Equal(
+		BytesToHex(dk64.AsSlice()),
+		"b945f9f617eb33c687034d3f441fc3536b2be20ddd873d2c1ac9ee40c223463d195753a0df0227cd397baeb1c9e888288fa446f919d65108bd72cb73ba2d7bb0",
+	)
+	// First 32 bytes match one-shot DeriveKey
+	let dk32 = DeriveKey(longCtx, mat3000.AsSlice())
+	t.Equal(BytesToHex(dk32.AsSlice()), BytesToHex(dk64.AsSlice()[0..32]))
+
+	// KeyedHashSlice & NewKeyedSlice error handling + VerifyMac constant-time verification
+	let key = OfficialKey()
+	let msg = MakeTestInput(2049)
+	let mac = t.AssertOk(KeyedHashSlice(key.AsSlice(), msg.AsSlice()))
+	t.Equal(BytesToHex(mac.AsSlice()), BytesToHex(KeyedHash(key, msg.AsSlice()).AsSlice()))
+	t.Assert(VerifyMac(key, msg.AsSlice(), mac.AsSlice()))
+
+	// Tampered 1 bit in MAC or wrong tag length must fail VerifyMac
+	var badMac = mac
+	badMac[31] = badMac[31] ^ 0x01u8
+	t.Assert(!VerifyMac(key, msg.AsSlice(), badMac.AsSlice()))
+	t.Assert(!VerifyMac(key, msg.AsSlice(), mac.AsSlice()[0..16]))
+
+	// Wrong key lengths rejected cleanly
+	let shortKey = b"too-short"
+	t.Equal(t.AssertErr(KeyedHashSlice(shortKey, msg.AsSlice())).kind, .InvalidKeyLength)
+	t.Equal(t.AssertErr(Hasher.NewKeyedSlice(shortKey)).kind, .InvalidKeyLength)
+
+	// Hasher.Zeroize & OutputReader.Zeroize clear internal sensitive state cleanly
+	var hk = Hasher.NewKeyed(key)
+	hk.Update(msg.AsSlice())
+	var reader = hk.FinalizeXof()
+	let tmp: Array[U8, 16] = Array.Zero()
+	reader.Fill(tmp.AsSlice())
+	reader.Zeroize()
+	hk.Zeroize()
+	t.Equal(hk.cvStackLen, 0)
+	t.Equal(hk.flags, 0u32)
+}
