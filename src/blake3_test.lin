@@ -359,3 +359,96 @@ fun TestBoundaryVectorsLongContextKdfMacVerifyAndZeroize(t: ^testing.Test) {
 	t.Equal(hk.cvStackLen, 0)
 	t.Equal(hk.flags, 0u32)
 }
+
+@Test
+fun TestHashMany4AndSimdSubtreeBoundaryParity(t: ^testing.Test) {
+	// Verify HashMany4 matches scalar CompressFullChunkPtr word-for-word for plain, keyed, and high 64-bit counters.
+	let input = MakeTestInput(4096)
+	let sl = input.AsSlice()
+	let key = OfficialKey()
+	let keyWords = WordsFromKeyBytes(key)
+	let counters: List[U64] = [0u64, 3u64, 0xFFFFFFFEu64, 0x100000000u64]
+	var ci: I64 = 0
+	for ci < counters.Len() {
+		let baseCounter = counters[ci]
+		let simdPlain = HashMany4(IV, sl, baseCounter, 0u32)
+		let simdKeyed = HashMany4(keyWords, sl, baseCounter, KEYED_HASH)
+		fixed (sl) {
+			unsafe {
+				let p = sl.AsPtr()
+				var lane: I64 = 0
+				for lane < 4 {
+					let scalarPlain = CompressFullChunkPtr(
+						IV,
+						p + lane * CHUNK_LEN,
+						baseCounter + lane as U64,
+						0u32,
+						0u32,
+					)
+					let scalarKeyed = CompressFullChunkPtr(
+						keyWords,
+						p + lane * CHUNK_LEN,
+						baseCounter + lane as U64,
+						KEYED_HASH,
+						0u32,
+					)
+					var w: I64 = 0
+					for w < 8 {
+						t.Equal(simdPlain[lane][w], scalarPlain[w])
+						t.Equal(simdKeyed[lane][w], scalarKeyed[w])
+						w += 1
+					}
+					lane += 1
+				}
+			}
+		}
+		ci += 1
+	}
+
+	// Verify exact parity between one-shot Hash/KeyedHash/DeriveKey and small-chunk streaming Hasher
+	// across all 4 KiB and 16 KiB SIMD boundaries (never hitting the 4-chunk fast path in scalar ref).
+	let sizes: List[I64] = [
+		2048, 4095, 4096, 4097, 8192, 16383, 16384, 16385, 20480, 32768, 36865, 65536,
+	]
+	var si: I64 = 0
+	for si < sizes.Len() {
+		let n = sizes[si]
+		let data = MakeTestInput(n)
+		let dsl = data.AsSlice()
+
+		// Scalar reference by feeding 512-byte slices (forces ChunkState scalar path, never 4-way SIMD).
+		var hScalar = Hasher.New()
+		var hKeyScalar = Hasher.NewKeyed(key)
+		var hDkScalar = Hasher.NewDeriveKey(OFFICIAL_CTX_STR)
+		var off: I64 = 0
+		for off < n {
+			let end = if off + 512 < n { off + 512 } else { n }
+			hScalar.Update(dsl[off..end])
+			hKeyScalar.Update(dsl[off..end])
+			hDkScalar.Update(dsl[off..end])
+			off = end
+		}
+
+		// Streaming SIMD Update (single call + unaligned prefix split).
+		var hSimd = Hasher.New()
+		hSimd.Update(dsl)
+		var hUnaligned = Hasher.New()
+		hUnaligned.Update(dsl[0..1024])
+		hUnaligned.Update(dsl[1024..n])
+
+		let expPlain = BytesToHex(hScalar.Finalize().AsSlice())
+		t.Equal(BytesToHex(Hash(dsl).AsSlice()), expPlain)
+		t.Equal(BytesToHex(hSimd.Finalize().AsSlice()), expPlain)
+		t.Equal(BytesToHex(hUnaligned.Finalize().AsSlice()), expPlain)
+		t.Equal(BytesToHex(KeyedHash(key, dsl).AsSlice()), BytesToHex(hKeyScalar.Finalize().AsSlice()))
+		t.Equal(BytesToHex(DeriveKey(OFFICIAL_CTX_STR, dsl).AsSlice()), BytesToHex(hDkScalar.Finalize().AsSlice()))
+
+		// Also verify 128-byte XOF parity between scalar and SIMD streaming Update.
+		let xofScalar: Array[U8, 128] = Array.Zero()
+		let xofSimd: Array[U8, 128] = Array.Zero()
+		hScalar.FinalizeInto(xofScalar.AsSlice())
+		hSimd.FinalizeInto(xofSimd.AsSlice())
+		t.Equal(BytesToHex(xofSimd.AsSlice()), BytesToHex(xofScalar.AsSlice()))
+		si += 1
+	}
+}

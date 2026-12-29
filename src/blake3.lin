@@ -395,6 +395,26 @@ def Hasher {
 					// SAFETY: `off + CHUNK_LEN < total <= data.Len()` and `data` is pinned by `fixed`.
 					unsafe {
 						let basePtr = data.AsPtr()
+						// 16-chunk aligned SIMD subtree path (4x HashMany4Ptr + 3x ParentCv4Ptr).
+						for (self.chunkState.chunkCounter & 15u64) == 0u64 && total - off > CHUNK_LEN * 16 {
+							let counter = self.chunkState.chunkCounter
+							let cv16 = CompressSubtree16Ptr(self.keyWords, basePtr + off, counter, self.flags)
+							let nextCounter = counter + 16u64
+							self.AddChunkChainingValue(cv16, nextCounter >> 4u64)
+							self.chunkState.chunkCounter = nextCounter
+							off += CHUNK_LEN * 16
+						}
+						// 4-way SIMD batch path for >= 4 full chunks (leaving at least 1 byte for chunkState).
+						for total - off > CHUNK_LEN * 4 {
+							let counter = self.chunkState.chunkCounter
+							let cvs = HashMany4Ptr(self.keyWords, basePtr + off, counter, self.flags)
+							self.AddChunkChainingValue(cvs[0], counter + 1u64)
+							self.AddChunkChainingValue(cvs[1], counter + 2u64)
+							self.AddChunkChainingValue(cvs[2], counter + 3u64)
+							self.AddChunkChainingValue(cvs[3], counter + 4u64)
+							self.chunkState.chunkCounter = counter + 4u64
+							off += CHUNK_LEN * 4
+						}
 						for total - off > CHUNK_LEN {
 							let counter = self.chunkState.chunkCounter
 							let chunkCv = CompressFullChunkPtr(self.keyWords, basePtr + off, counter, self.flags, 0u32)
@@ -469,38 +489,205 @@ def Hasher {
 	}
 }
 
+/// Compresses a non-empty partial tail chunk (`1 <= len < 1024`) into its chaining value.
+unsafe fun CompressPartialChunkCvPtr(
+	keyWords: Array[U32, 8],
+	basePtr: *U8,
+	len: I64,
+	counter: U64,
+	flags: U32,
+) -> Array[U32, 8] {
+	var cv = keyWords
+	var off: I64 = 0
+	var blocksCompressed: U8 = 0u8
+	unsafe {
+		for len - off > BLOCK_LEN {
+			let startFlag = if blocksCompressed == 0u8 {
+				CHUNK_START
+			} else {
+				0u32
+			}
+			let p = basePtr + off
+			let words: Array[U32, 16] = [
+				LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
+				LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28),
+				LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36), LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44),
+				LoadU32LEPtr(p, 48), LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
+			]
+			cv = First8Words(CompressWords(cv, words, counter, 64u32, flags | startFlag))
+			blocksCompressed += 1u8
+			off += BLOCK_LEN
+		}
+		let rem = len - off
+		let startFlag = if blocksCompressed == 0u8 {
+			CHUNK_START
+		} else {
+			0u32
+		}
+		let endFlags = flags | startFlag | CHUNK_END
+		if rem == BLOCK_LEN {
+			let p = basePtr + off
+			let words: Array[U32, 16] = [
+				LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
+				LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28),
+				LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36), LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44),
+				LoadU32LEPtr(p, 48), LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
+			]
+			return First8Words(CompressWords(cv, words, counter, 64u32, endFlags))
+		}
+		let tail: Array[U8, 64] = Array.Zero()
+		if rem > 0 {
+			mem.Copy(tail.AsPtr(), basePtr + off, rem)
+		}
+		First8Words(CompressWords(cv, WordsFromBlock64(tail), counter, rem as U32, endFlags))
+	}
+}
+
+/// One-shot multi-chunk hash (`data.Len() > 1024`) using 4-way SIMD for all full 4-chunk groups
+/// (including exact 4 KiB inputs) without zero-initializing an entire 54-deep `Hasher`.
+fun HashMultiChunk(keyWords: Array[U32, 8], data: Slice[U8], flags: U32) -> Array[U8, 32] {
+	let total = data.Len()
+	var cvStack: Array[Array[U32, 8], 54] = unsafe mem.Uninit[Array[Array[U32, 8], 54]]()
+	var stackLen: I64 = 0
+	var maxStack: I64 = 0
+	var off: I64 = 0
+	var chunkCounter: U64 = 0u64
+	var lastCv: Array[U32, 8] = Array.Zero()
+
+	fixed (data) {
+		// SAFETY: All pointer ranges are bounded by `total == data.Len()` and pinned by `fixed`.
+		unsafe {
+			let basePtr = data.AsPtr()
+
+			// Process aligned 16-chunk (16 KiB) subtrees strictly before the end of input:
+			// 4x HashMany4Ptr + 3x ParentCv4Ptr reduces 16 chunks to 1 subtree CV.
+			for total - off > CHUNK_LEN * 16 {
+				var cv16 = CompressSubtree16Ptr(keyWords, basePtr + off, chunkCounter, flags)
+				chunkCounter += 16u64
+				var tc = chunkCounter >> 4u64
+				for (tc & 1u64) == 0u64 {
+					stackLen -= 1
+					cv16 = ParentCv(cvStack[stackLen], cv16, keyWords, flags)
+					tc = tc >> 1u64
+				}
+				cvStack[stackLen] = cv16
+				stackLen += 1
+				if stackLen > maxStack {
+					maxStack = stackLen
+				}
+				off += CHUNK_LEN * 16
+			}
+
+			// Process all remaining 4-chunk (4 KiB) groups in parallel via U32x4 SIMD.
+			for total - off >= CHUNK_LEN * 4 {
+				let cvs = HashMany4Ptr(keyWords, basePtr + off, chunkCounter, flags)
+				let isFinalBatch = off + CHUNK_LEN * 4 == total
+				let pushCount: I64 = if isFinalBatch { 3 } else { 4 }
+				var lane: I64 = 0
+				for lane < pushCount {
+					var cv = cvs[lane]
+					chunkCounter += 1u64
+					var tc = chunkCounter
+					for (tc & 1u64) == 0u64 {
+						stackLen -= 1
+						cv = ParentCv(cvStack[stackLen], cv, keyWords, flags)
+						tc = tc >> 1u64
+					}
+					cvStack[stackLen] = cv
+					stackLen += 1
+					if stackLen > maxStack {
+						maxStack = stackLen
+					}
+					lane += 1
+				}
+				off += CHUNK_LEN * 4
+				if isFinalBatch {
+					lastCv = cvs[3]
+				}
+			}
+
+			// Process remaining full chunks strictly before the final chunk.
+			for total - off > CHUNK_LEN {
+				var cv = CompressFullChunkPtr(keyWords, basePtr + off, chunkCounter, flags, 0u32)
+				chunkCounter += 1u64
+				var tc = chunkCounter
+				for (tc & 1u64) == 0u64 {
+					stackLen -= 1
+					cv = ParentCv(cvStack[stackLen], cv, keyWords, flags)
+					tc = tc >> 1u64
+				}
+				cvStack[stackLen] = cv
+				stackLen += 1
+				if stackLen > maxStack {
+					maxStack = stackLen
+				}
+				off += CHUNK_LEN
+			}
+
+			// Process final chunk if not already produced by an exact 4 KiB final batch.
+			let rem = total - off
+			if rem == CHUNK_LEN {
+				lastCv = CompressFullChunkPtr(keyWords, basePtr + off, chunkCounter, flags, 0u32)
+			} else if rem > 0 {
+				lastCv = CompressPartialChunkCvPtr(keyWords, basePtr + off, rem, chunkCounter, flags)
+			}
+		}
+	}
+
+	// Merge remaining stack entries up to the root node (at least 1 entry exists since total > 1024).
+	for stackLen > 1 {
+		stackLen -= 1
+		lastCv = ParentCv(cvStack[stackLen], lastCv, keyWords, flags)
+	}
+	let rootWords = ParentBlockWords(cvStack[0], lastCv)
+	let out = WordsToBytes32(First8Words(CompressWords(keyWords, rootWords, 0u64, BLOCK_LEN as U32, flags | PARENT | ROOT)))
+
+	if flags != 0u32 {
+		var i: I64 = 0
+		for i < maxStack {
+			var cv = cvStack[i]
+			ZeroizeU32Arr8(var cv)
+			cvStack[i] = cv
+			i += 1
+		}
+		ZeroizeU32Arr8(var lastCv)
+	}
+	out
+}
+
 /// Computes the 32-byte BLAKE3 hash of `data`.
 pub fun Hash(data: Slice[U8]) -> Array[U8, 32] {
 	if data.Len() <= CHUNK_LEN {
 		return HashSingleChunk(IV, data, 0u32)
 	}
-	var h = Hasher.New()
-	h.Update(data)
-	h.Finalize()
+	HashMultiChunk(IV, data, 0u32)
 }
 
 /// Computes the 32-byte keyed BLAKE3 hash (MAC) of `data` using a 32-byte `key`.
 pub fun KeyedHash(key: Array[U8, 32], data: Slice[U8]) -> Array[U8, 32] {
 	var kw = WordsFromKeyBytes(key)
-	if data.Len() <= CHUNK_LEN {
-		let out = HashSingleChunk(kw, data, KEYED_HASH)
-		ZeroizeU32Arr8(var kw)
-		return out
+	let out = if data.Len() <= CHUNK_LEN {
+		HashSingleChunk(kw, data, KEYED_HASH)
+	} else {
+		HashMultiChunk(kw, data, KEYED_HASH)
 	}
-	var h = Hasher.NewInternal(kw, KEYED_HASH)
 	ZeroizeU32Arr8(var kw)
-	h.Update(data)
-	let out = h.Finalize()
-	h.Zeroize()
 	out
 }
 
 /// Computes the 32-byte keyed BLAKE3 hash (MAC) from a slice `key`, validating `key.Len() == 32`.
 pub fun KeyedHashSlice(key: Slice[U8], data: Slice[U8]) -> Array[U8, 32] ! Blake3Error {
-	var h = try Hasher.NewKeyedSlice(key)
-	h.Update(data)
-	let out = h.Finalize()
-	h.Zeroize()
+	if key.Len() != KEY_LEN {
+		return .Err(Blake3Error.New(.InvalidKeyLength, "blake3: keyed hash requires a 32-byte key"))
+	}
+	var arr: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < KEY_LEN {
+		arr[i] = key[i]
+		i += 1
+	}
+	let out = KeyedHash(arr, data)
+	ZeroizeU8Slice(arr.AsSlice())
 	.Ok(out)
 }
 
@@ -521,24 +708,16 @@ pub fun DeriveKey(context: String, keyMaterial: Slice[U8]) -> Array[U8, 32] {
 	let ctxKey = if ctxBytes.Len() <= CHUNK_LEN {
 		HashSingleChunk(IV, ctxBytes, DERIVE_KEY_CONTEXT)
 	} else {
-		var ctxHasher = Hasher.NewInternal(IV, DERIVE_KEY_CONTEXT)
-		ctxHasher.Update(ctxBytes)
-		let k = ctxHasher.Finalize()
-		ctxHasher.Zeroize()
-		k
+		HashMultiChunk(IV, ctxBytes, DERIVE_KEY_CONTEXT)
 	}
 	var kw = WordsFromKeyBytes(ctxKey)
 	ZeroizeU8Slice(ctxKey.AsSlice())
-	if keyMaterial.Len() <= CHUNK_LEN {
-		let out = HashSingleChunk(kw, keyMaterial, DERIVE_KEY_MATERIAL)
-		ZeroizeU32Arr8(var kw)
-		return out
+	let out = if keyMaterial.Len() <= CHUNK_LEN {
+		HashSingleChunk(kw, keyMaterial, DERIVE_KEY_MATERIAL)
+	} else {
+		HashMultiChunk(kw, keyMaterial, DERIVE_KEY_MATERIAL)
 	}
-	var h = Hasher.NewInternal(kw, DERIVE_KEY_MATERIAL)
 	ZeroizeU32Arr8(var kw)
-	h.Update(keyMaterial)
-	let out = h.Finalize()
-	h.Zeroize()
 	out
 }
 
