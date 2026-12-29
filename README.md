@@ -1,15 +1,28 @@
 # blake3
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin implementation of the [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) cryptographic hash function, keyed hash (MAC), extendable-output function (XOF), and key derivation function (KDF).
 
-纯 Lin 实现的 [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 密码学哈希、带密钥哈希（MAC）、可扩展输出函数（XOF）与密钥派生函数（KDF）。
-
 - Zero external dependencies (`[pure]`)
-- `@NoGC` zero-heap-allocation compression hot path (`src/compress.lin`)
-- Supports arbitrary streaming input, full Merkle tree parent chaining, and arbitrary-length XOF output
+- `@NoGC` zero-heap-allocation compression hot path (`src/compress.lin`) with direct chunk compression, unaligned word loads, and single-chunk fast path
+- Supports arbitrary streaming input, full Merkle tree parent chaining, and arbitrary-length XOF output (with `Seek`)
 - Verified against official BLAKE3 test vectors (including 100 KiB multi-chunk input and 131-byte XOF)
 
-## Usage / 用法
+## Requirements
+
+- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`
+
+## Installation
+
+Add `blake3` to your `lin.toml`:
+
+```toml
+[dependencies]
+"lin-community/blake3" = "0.1.1"
+```
+
+## Usage
 
 ```lin
 import blake3
@@ -69,7 +82,7 @@ fun Example() {
 - `Finalize`, `FinalizeInto`, and `FinalizeXof` take `self` by value/immutable reference and do not consume or mutate the `Hasher`, so you can snapshot digests mid-stream and continue calling `Update`.
 - `FinalizeInto` and `OutputReader.Fill` write directly into the caller-provided mutable buffer slice (`Array[U8, N].AsSlice()` or `List[U8].AsSlice()`). Do not pass a read-only static `b"..."` byte literal as the output slice.
 
-## Verification / 验证
+## Verification
 
 ```bash
 lin fmt --check
