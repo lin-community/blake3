@@ -6,8 +6,8 @@ import core.simd
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@Inline
+	// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned.
 	unsafe fun Load4WordsChunkPtr(p: *U8, off: I64) -> simd.U32x4 {
-		// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned.
 		unsafe {
 			simd.U32x4.Load((p + off) as *U32)
 		}
@@ -16,8 +16,8 @@ import core.simd
 
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
 	@Inline
+	// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned.
 	unsafe fun Load4WordsChunkPtr(p: *U8, off: I64) -> simd.U32x4 {
-		// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned.
 		unsafe {
 			let tmp: Array[U32, 4] = [
 				LoadU32LEPtr(p, off), LoadU32LEPtr(p, off + 4), LoadU32LEPtr(p, off + 8),
@@ -521,9 +521,9 @@ unsafe fun Compress4BlockSimd(cvPtr: *U32, msgPtr: *U32, metaPtr: *U32, flags: U
 }
 
 /// Transposes 4 chunks x 16 message words at `off` into `msgPtr[0..64]`.
+// SAFETY: Caller guarantees `p0..p3` each have at least `off + 64` readable bytes and `msgPtr[0..64]` is writable.
 @Inline
 unsafe fun Transpose4BlockMsg(p0: *U8, p1: *U8, p2: *U8, p3: *U8, off: I64, msgPtr: *U32) {
-	// SAFETY: Caller guarantees `p0..p3` each have at least `off + 64` readable bytes and `msgPtr[0..64]` is writable.
 	unsafe {
 		let a0 = Load4WordsChunkPtr(p0, off)
 		let a1 = Load4WordsChunkPtr(p1, off)
@@ -581,9 +581,9 @@ unsafe fun Transpose4BlockMsg(p0: *U8, p1: *U8, p2: *U8, p3: *U8, off: I64, msgP
 
 /// Transposes 8x4 chaining-value vectors in `cvPtr[0..32]` into 4x8 per-chunk chaining values
 /// directly at `outPtr[0..32]`.
+// SAFETY: Caller guarantees `cvPtr[0..32]` is readable and `outPtr[0..32]` is writable.
 @Inline
 unsafe fun TransposeCv4OutPtr(cvPtr: *U32, outPtr: *U32) {
-	// SAFETY: Caller guarantees `cvPtr[0..32]` is readable and `outPtr[0..32]` is writable.
 	unsafe {
 		let cv0 = simd.U32x4.Load(cvPtr + 0)
 		let cv1 = simd.U32x4.Load(cvPtr + 4)
@@ -801,6 +801,7 @@ unsafe fun ParentCv4IntoPtr(keyWords: Array[U32, 8], childrenPtr: *U32, flags: U
 /// SAFETY: Caller guarantees `basePtr[0..16384]` is valid, readable, and pinned,
 /// and `counter` is a multiple of 16.
 unsafe fun CompressSubtree16Ptr(keyWords: Array[U32, 8], basePtr: *U8, counter: U64, flags: U32) -> Array[U32, 8] {
+	// SAFETY: POD stack arrays `grp16` (128 U32s), `lvl1` (64 U32s), `lvl2` (32 U32s) fully written before read.
 	let grp16: Array[Array[U32, 8], 16] = unsafe mem.Uninit[Array[Array[U32, 8], 16]]()
 	let lvl1: Array[Array[U32, 8], 8] = unsafe mem.Uninit[Array[Array[U32, 8], 8]]()
 	let lvl2: Array[Array[U32, 8], 4] = unsafe mem.Uninit[Array[Array[U32, 8], 4]]()

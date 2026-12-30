@@ -6,8 +6,8 @@ import core.simd
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@Inline
+	// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
 	unsafe fun StoreQuadRowsLE(r0: simd.U32x4, r1: simd.U32x4, r2: simd.U32x4, r3: simd.U32x4, dst: *U8, byteOff: I64) {
-		// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
 		unsafe {
 			r0.Store((dst + byteOff) as *U32)
 			r1.Store((dst + 64 + byteOff) as *U32)
@@ -19,8 +19,8 @@ import core.simd
 
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
 	@Inline
+	// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
 	unsafe fun StoreQuadRowsLE(r0: simd.U32x4, r1: simd.U32x4, r2: simd.U32x4, r3: simd.U32x4, dst: *U8, byteOff: I64) {
-		// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
 		unsafe {
 			StoreU32LEPtr(dst, byteOff, r0.x0)
 			StoreU32LEPtr(dst, byteOff + 4, r0.x1)
@@ -44,6 +44,7 @@ import core.simd
 
 /// Stores 4 transposed `U32x4` lanes `[l0, l1, l2, l3]` of 4 consecutive words into
 /// `dst + lane*64 + byteOff` (`lane = 0..3`) in little-endian byte order.
+// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
 @Inline
 unsafe fun StoreTransposedQuadWords(
 	v0: simd.U32x4,
@@ -53,7 +54,7 @@ unsafe fun StoreTransposedQuadWords(
 	dst: *U8,
 	byteOff: I64,
 ) {
-	// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
+	// SAFETY: `dst + lane*64 + byteOff .. +16` contract upheld by caller for lane=0..3.
 	unsafe {
 		let lo0 = v0.ZipLo(v2)
 		let lo1 = v0.ZipHi(v2)
@@ -577,6 +578,7 @@ unsafe fun Compress4XofBlocksPtr(
 	dst: *U8,
 	numQuads: I64,
 ) {
+	// SAFETY: POD stack arrays `cvBuf` (32 U32s) and `msgBuf` (64 U32s) fully written before read.
 	let cvBuf: Array[U32, 32] = unsafe mem.Uninit[Array[U32, 32]]()
 	let msgBuf: Array[U32, 64] = unsafe mem.Uninit[Array[U32, 64]]()
 	// SAFETY: `cvBuf` (32) and `msgBuf` (64) are fixed stack arrays; `dst` bounds guaranteed by caller.
@@ -1154,6 +1156,7 @@ unsafe fun Compress4XofBlocksPtr(
 		blockLen: U32,
 		flags: U32,
 	) -> Array[U32, 8] {
+		// SAFETY: POD 8-word stack array fully initialized by `Compress1BlockSimdCvOutPtr` before return.
 		let out: Array[U32, 8] = unsafe mem.Uninit[Array[U32, 8]]()
 		// SAFETY: `cv` (8 U32s), `m` (16 U32s), `out` (8 U32s) are valid.
 		unsafe {

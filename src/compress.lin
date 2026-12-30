@@ -24,16 +24,16 @@ pub const IV: Array[U32, 8] = [
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@Inline
+	// SAFETY: Caller guarantees `p + off .. p + off + 4` is in-bounds and pinned.
 	unsafe fun LoadU32LEPtr(p: *U8, off: I64) -> U32 {
-		// SAFETY: Caller guarantees `p + off .. p + off + 4` is in-bounds and pinned.
 		unsafe {
 			mem.ReadUnaligned[U32]((p + off) as *U32)
 		}
 	}
 
 	@Inline
+	// SAFETY: Caller guarantees `dst + off .. dst + off + 4` is in-bounds and writable.
 	unsafe fun StoreU32LEPtr(dst: *U8, off: I64, v: U32) {
-		// SAFETY: Caller guarantees `dst + off .. dst + off + 4` is in-bounds and writable.
 		unsafe {
 			mem.WriteUnaligned[U32]((dst + off) as *U32, v)
 		}
@@ -42,8 +42,8 @@ pub const IV: Array[U32, 8] = [
 
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
 	@Inline
+	// SAFETY: Caller guarantees `p + off .. p + off + 4` is in-bounds and pinned.
 	unsafe fun LoadU32LEPtr(p: *U8, off: I64) -> U32 {
-		// SAFETY: Caller guarantees `p + off .. p + off + 4` is in-bounds and pinned.
 		unsafe {
 			(p[off] as U32) | ((p[off + 1] as U32) << 8u32) | ((p[off + 2] as U32) << 16u32) |
 				((p[off + 3] as U32) << 24u32)
@@ -51,8 +51,8 @@ pub const IV: Array[U32, 8] = [
 	}
 
 	@Inline
+	// SAFETY: Caller guarantees `dst + off .. dst + off + 4` is in-bounds and writable.
 	unsafe fun StoreU32LEPtr(dst: *U8, off: I64, v: U32) {
-		// SAFETY: Caller guarantees `dst + off .. dst + off + 4` is in-bounds and writable.
 		unsafe {
 			dst[off] = (v & 0xFFu32) as U8
 			dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
@@ -122,6 +122,7 @@ pub fun WordsFromSlice64(data: Slice[U8], off: I64) -> Array[U32, 16] {
 
 /// Encodes 8 `U32` words as 32 little-endian bytes.
 pub fun WordsToBytes32(words: Array[U32, 8]) -> Array[U8, 32] {
+	// SAFETY: POD 32-byte stack array; all 32 bytes are written immediately below before return.
 	let out: Array[U8, 32] = unsafe mem.Uninit[Array[U8, 32]]()
 	// SAFETY: `out` is a fixed 32-byte stack array; all 32 bytes are written below.
 	unsafe {
@@ -139,9 +140,9 @@ pub fun WordsToBytes32(words: Array[U32, 8]) -> Array[U8, 32] {
 }
 
 /// Encodes 16 `U32` words directly into `dst[0..64]` as little-endian bytes.
+// SAFETY: Caller guarantees `dst[0..64]` is valid and writable.
 @Inline
 unsafe fun WriteWords64Ptr(dst: *U8, words: Array[U32, 16]) {
-	// SAFETY: Caller guarantees `dst[0..64]` is valid and writable.
 	unsafe {
 		StoreU32LEPtr(dst, 0, words[0])
 		StoreU32LEPtr(dst, 4, words[1])
@@ -164,6 +165,7 @@ unsafe fun WriteWords64Ptr(dst: *U8, words: Array[U32, 16]) {
 
 /// Encodes 16 `U32` words as 64 little-endian bytes.
 pub fun WordsToBytes64(words: Array[U32, 16]) -> Array[U8, 64] {
+	// SAFETY: POD 64-byte stack array fully written by `WriteWords64Ptr` immediately below.
 	let out: Array[U8, 64] = unsafe mem.Uninit[Array[U8, 64]]()
 	// SAFETY: `out` is a fixed 64-byte stack array fully written by `WriteWords64Ptr`.
 	unsafe {
@@ -195,6 +197,7 @@ pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
 	}
 
 	@Inline
+	// SAFETY: Caller guarantees `p[0..64]` is pinned and readable; little-endian arch.
 	unsafe fun CompressBlockBytesCvPtr(
 		cv: Array[U32, 8],
 		p: *U8,
@@ -202,7 +205,7 @@ pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
 		blockLen: U32,
 		flags: U32,
 	) -> Array[U32, 8] {
-		// SAFETY: Caller guarantees `p[0..64]` is pinned and readable; little-endian arch.
+		// SAFETY: `p[0..64]` contract upheld by caller; little-endian arch.
 		unsafe {
 			Compress1BlockSimdCvPtr(cv, p as *U32, counter, blockLen, flags)
 		}
@@ -236,6 +239,7 @@ pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
 	}
 
 	@Inline
+	// SAFETY: Caller guarantees `p[0..64]` is pinned and readable.
 	unsafe fun CompressBlockBytesCvPtr(
 		cv: Array[U32, 8],
 		p: *U8,
@@ -243,7 +247,7 @@ pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
 		blockLen: U32,
 		flags: U32,
 	) -> Array[U32, 8] {
-		// SAFETY: Caller guarantees `p[0..64]` is pinned and readable.
+		// SAFETY: `p[0..64]` contract upheld by caller.
 		unsafe {
 			let words: Array[U32, 16] = [
 				LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
@@ -987,6 +991,7 @@ pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
 /// Compresses a full 1024-byte chunk directly from pinned pointer `chunkPtr`, keeping the
 /// 8-word chaining value in registers across all 16 blocks with zero intermediate array copies.
 @When(BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .X86_64) {
+	// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable.
 	unsafe fun CompressFullChunkPtr(
 		keyWords: Array[U32, 8],
 		chunkPtr: *U8,
@@ -994,7 +999,7 @@ pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
 		baseFlags: U32,
 		lastBlockExtraFlags: U32,
 	) -> Array[U32, 8] {
-		// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable.
+		// SAFETY: `chunkPtr[0..1024]` contract upheld by caller.
 		unsafe {
 			CompressFullChunkSimdPtr(keyWords, chunkPtr, counter, baseFlags, lastBlockExtraFlags)
 		}
@@ -1002,6 +1007,7 @@ pub fun First8Words(state: Array[U32, 16]) -> Array[U32, 8] {
 }
 
 @When(BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .X86_64) {
+	// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable.
 	unsafe fun CompressFullChunkPtr(
 		keyWords: Array[U32, 8],
 		chunkPtr: *U8,

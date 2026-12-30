@@ -507,6 +507,7 @@ def Hasher {
 }
 
 /// Compresses a non-empty partial tail chunk (`1 <= len < 1024`) into its chaining value.
+// SAFETY: Caller guarantees `basePtr[0..len]` is valid, readable, and pinned.
 unsafe fun CompressPartialChunkCvPtr(
 	keyWords: Array[U32, 8],
 	basePtr: *U8,
@@ -560,6 +561,7 @@ unsafe fun CompressPartialChunkCvPtr(
 /// (including exact 4 KiB inputs) without zero-initializing an entire 54-deep `Hasher`.
 fun HashMultiChunk(keyWords: Array[U32, 8], data: Slice[U8], flags: U32) -> Array[U8, 32] {
 	let total = data.Len()
+	// SAFETY: POD stack array; entries `0..stackLen` are always written before read.
 	var cvStack: Array[Array[U32, 8], 54] = unsafe mem.Uninit[Array[Array[U32, 8], 54]]()
 	var stackLen: I64 = 0
 	var maxStack: I64 = 0
