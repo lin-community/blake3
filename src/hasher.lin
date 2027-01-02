@@ -344,7 +344,7 @@ unsafe fun CompressPartialChunkCvPtr(
 		}
 		let tail: Array[U8, 64] = Array.Zero()
 		if rem > 0 {
-			mem.Copy(tail.AsPtr(), basePtr + off, rem)
+			CopyBytesUnalignedPtr(tail.AsPtr(), basePtr + off, rem)
 		}
 		let outCv = CompressBlockBytesCvPtr(cv, tail.AsPtr(), counter, rem as U32, endFlags)
 		if flags != 0u32 {

@@ -6,8 +6,9 @@ import core.simd
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@Inline
-	// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
+	// SAFETY: Caller guarantees `dst` is 4-byte aligned and `dst + lane*64 + byteOff .. +16` is writable for lane=0..3.
 	unsafe fun StoreQuadRowsLE(r0: simd.U32x4, r1: simd.U32x4, r2: simd.U32x4, r3: simd.U32x4, dst: *U8, byteOff: I64) {
+		// SAFETY: 4-byte alignment and bounds guaranteed by caller (`Compress4XofBlocksPtr`).
 		unsafe {
 			r0.Store((dst + byteOff) as *U32)
 			r1.Store((dst + 64 + byteOff) as *U32)

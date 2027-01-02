@@ -1,0 +1,121 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakePaddedUnaligned(len: I64, pad: I64) -> List[U8] {
+	let buf = List[U8].WithCapacity(pad + len + 4)
+	var i: I64 = 0
+	for i < pad {
+		buf.Push(0xAAu8)
+		i += 1
+	}
+	i = 0
+	for i < len {
+		buf.Push((i % 251) as U8)
+		i += 1
+	}
+	i = 0
+	for i < 4 {
+		buf.Push(0x55u8)
+		i += 1
+	}
+	buf
+}
+
+@Test
+fun TestUnalignedSubsliceHashKeyedKdfAndMultiChunk(t: ^testing.Test) {
+	let key = OfficialKey()
+	let lengths: List[I64] = [1, 3, 63, 64, 65, 128, 1023, 1024, 1025, 4096, 4097, 16384, 17500]
+
+	for n in lengths {
+		let refData = MakeTestInput(n)
+		let expHash = BytesToHex(Hash(refData.AsSlice()).AsSlice())
+		let expMac = BytesToHex(KeyedHash(key, refData.AsSlice()).AsSlice())
+		let expKdf = BytesToHex(DeriveKey(OFFICIAL_CTX_STR, refData.AsSlice()).AsSlice())
+
+		var off: I64 = 1
+		for off <= 3 {
+			let padded = MakePaddedUnaligned(n, off)
+			let sub = padded.AsSlice()[off..off + n]
+
+			t.Equal(BytesToHex(Hash(sub).AsSlice()), expHash)
+			t.Equal(BytesToHex(KeyedHash(key, sub).AsSlice()), expMac)
+			t.Equal(BytesToHex(DeriveKey(OFFICIAL_CTX_STR, sub).AsSlice()), expKdf)
+
+			// Streaming Hasher.Update with unaligned input chunks.
+			var h = Hasher.New()
+			let split = n / 2
+			h.Update(sub[0..split])
+			h.Update(sub[split..n])
+			t.Equal(BytesToHex(h.Finalize().AsSlice()), expHash)
+
+			off += 1
+		}
+	}
+
+	// Direct HashMany4 with unaligned 4096-byte subslices (+1, +2, +3).
+	let ref4k = MakeTestInput(4096)
+	let expMany = HashMany4(IV, ref4k.AsSlice(), 0u64, 0u32)
+	var off: I64 = 1
+	for off <= 3 {
+		let padded = MakePaddedUnaligned(4096, off)
+		let gotMany = HashMany4(IV, padded.AsSlice()[off..off + 4096], 0u64, 0u32)
+		var c: I64 = 0
+		for c < 4 {
+			var w: I64 = 0
+			for w < 8 {
+				t.Equal(gotMany[c][w], expMany[c][w])
+				w += 1
+			}
+			c += 1
+		}
+		off += 1
+	}
+}
+
+@Test
+fun TestUnalignedOutputSubsliceXofAndFinalizeInto(t: ^testing.Test) {
+	let input = MakePaddedUnaligned(1500, 1)
+	let subIn = input.AsSlice()[1..1501]
+	let outLengths: List[I64] = [32, 64, 131, 256, 512, 1024, 1050]
+
+	var h = Hasher.New()
+	h.Update(subIn)
+
+	for outLen in outLengths {
+		let refOut = List[U8].WithCapacity(outLen)
+		var i: I64 = 0
+		for i < outLen {
+			refOut.Push(0u8)
+			i += 1
+		}
+		h.FinalizeInto(refOut.AsSlice())
+		let expHex = BytesToHex(refOut.AsSlice())
+
+		var off: I64 = 1
+		for off <= 3 {
+			let dstBuf = List[U8].WithCapacity(off + outLen + 4)
+			i = 0
+			for i < off + outLen + 4 {
+				dstBuf.Push(0u8)
+				i += 1
+			}
+			let dstSub = dstBuf.AsSlice()[off..off + outLen]
+			h.FinalizeInto(dstSub)
+			t.Equal(BytesToHex(dstSub), expHex)
+
+			var reader = h.FinalizeXof()
+			let xofBuf = List[U8].WithCapacity(off + outLen + 4)
+			i = 0
+			for i < off + outLen + 4 {
+				xofBuf.Push(0u8)
+				i += 1
+			}
+			let xofSub = xofBuf.AsSlice()[off..off + outLen]
+			reader.Fill(xofSub)
+			t.Equal(BytesToHex(xofSub), expHex)
+
+			off += 1
+		}
+	}
+}

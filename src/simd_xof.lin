@@ -51,21 +51,51 @@ unsafe fun Compress4XofBlocksPtr(
 		simd.U32x4.Splat(blockWords[14]).Store(msgPtr + 56)
 		simd.U32x4.Splat(blockWords[15]).Store(msgPtr + 60)
 
+		let aligned = ((dst as USize) & 3usize) == 0usize
 		var ctr = baseCounter
 		var q: I64 = 0
-		for q < numQuads {
-			let c0 = ctr
-			let c1 = ctr + 1u64
-			let c2 = ctr + 2u64
-			let c3 = ctr + 3u64
-			let metaBuf: Array[U32, 8] = [
-				(c0 & 0xFFFFFFFFu64) as U32, (c1 & 0xFFFFFFFFu64) as U32,
-				(c2 & 0xFFFFFFFFu64) as U32, (c3 & 0xFFFFFFFFu64) as U32, (c0 >> 32u64) as U32,
-				(c1 >> 32u64) as U32, (c2 >> 32u64) as U32, (c3 >> 32u64) as U32,
-			]
-			Compress4XofStepSimd(cvPtr, msgPtr, metaBuf.AsPtr(), blockLen, flags, dst + q * 256)
-			ctr += 4u64
-			q += 1
+		if aligned {
+			for q < numQuads {
+				let c0 = ctr
+				let c1 = ctr + 1u64
+				let c2 = ctr + 2u64
+				let c3 = ctr + 3u64
+				let metaBuf: Array[U32, 8] = [
+					(c0 & 0xFFFFFFFFu64) as U32, (c1 & 0xFFFFFFFFu64) as U32,
+					(c2 & 0xFFFFFFFFu64) as U32, (c3 & 0xFFFFFFFFu64) as U32, (c0 >> 32u64) as U32,
+					(c1 >> 32u64) as U32, (c2 >> 32u64) as U32, (c3 >> 32u64) as U32,
+				]
+				Compress4XofStepSimd(cvPtr, msgPtr, metaBuf.AsPtr(), blockLen, flags, dst + q * 256)
+				ctr += 4u64
+				q += 1
+			}
+		} else {
+			// SAFETY: POD 64-word (256B, 4-byte aligned) stack buffer fully written by `Compress4XofStepSimd` before copy.
+			let tmpBuf: Array[U32, 64] = unsafe mem.Uninit[Array[U32, 64]]()
+			let tmpPtr = tmpBuf.AsPtr() as *U8
+			for q < numQuads {
+				let c0 = ctr
+				let c1 = ctr + 1u64
+				let c2 = ctr + 2u64
+				let c3 = ctr + 3u64
+				let metaBuf: Array[U32, 8] = [
+					(c0 & 0xFFFFFFFFu64) as U32, (c1 & 0xFFFFFFFFu64) as U32,
+					(c2 & 0xFFFFFFFFu64) as U32, (c3 & 0xFFFFFFFFu64) as U32, (c0 >> 32u64) as U32,
+					(c1 >> 32u64) as U32, (c2 >> 32u64) as U32, (c3 >> 32u64) as U32,
+				]
+				Compress4XofStepSimd(cvPtr, msgPtr, metaBuf.AsPtr(), blockLen, flags, tmpPtr)
+				CopyBytesUnalignedPtr(dst + q * 256, tmpPtr, 256)
+				ctr += 4u64
+				q += 1
+			}
+			if (flags & (KEYED_HASH | DERIVE_KEY_CONTEXT | DERIVE_KEY_MATERIAL)) != 0u32 {
+				let tp32 = tmpBuf.AsPtr()
+				var zi: I64 = 0
+				for zi < 64 {
+					mem.VolatileWrite[U32](tp32 + zi, 0u32)
+					zi += 1
+				}
+			}
 		}
 
 		if (flags & (KEYED_HASH | DERIVE_KEY_CONTEXT | DERIVE_KEY_MATERIAL)) != 0u32 {

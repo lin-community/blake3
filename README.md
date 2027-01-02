@@ -11,7 +11,7 @@ Pure-Lin implementation of the [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) c
 
 ## Requirements
 
-- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0-rc.1`
+- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`
 
 ## Installation
 
@@ -19,7 +19,7 @@ Add `blake3` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/blake3" = "0.1.4"
+"lin-community/blake3" = "0.1.8"
 ```
 
 ## Usage
@@ -88,7 +88,7 @@ fun Example() {
 
 ## Benchmarks
 
-Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench --opt speed --samples 5 --time 300ms .`), all benchmarks `0 B / 0 allocs`:
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0` (`lin bench --opt speed --samples 5 --time 300ms .`), all benchmarks `0 B / 0 allocs`:
 
 | Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Speedup | C `-O3` Scalar Ref |
 |---|---:|---:|---:|---:|

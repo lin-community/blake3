@@ -11,7 +11,7 @@
 
 ## 环境要求
 
-- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0-rc.1`
+- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`
 
 ## 安装
 
@@ -19,7 +19,7 @@
 
 ```toml
 [dependencies]
-"lin-community/blake3" = "0.1.4"
+"lin-community/blake3" = "0.1.8"
 ```
 
 ## 用法
@@ -88,7 +88,7 @@ fun Example() {
 
 ## 性能基准
 
-测试环境：Apple Silicon（`aarch64-macos`），`Lin 0.22.0-rc.1`（`lin bench --opt speed --samples 5 --time 300ms .`），所有基准均为 `0 B / 0 allocs`：
+测试环境：Apple Silicon（`aarch64-macos`），`Lin 0.22.0`（`lin bench --opt speed --samples 5 --time 300ms .`），所有基准均为 `0 B / 0 allocs`：
 
 | 基准项 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | C `-O3` 标量参考 |
 |---|---:|---:|---:|---:|

@@ -6,10 +6,26 @@ import core.simd
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@Inline
-	// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned.
+	// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds, pinned, and 4-byte aligned.
 	unsafe fun Load4WordsChunkPtr(p: *U8, off: I64) -> simd.U32x4 {
+		// SAFETY: 4-byte alignment, bounds, and lifetime guaranteed by caller (`Transpose4BlockMsg`).
 		unsafe {
 			simd.U32x4.Load((p + off) as *U32)
+		}
+	}
+
+	@Inline(false)
+	@Cold
+	// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned (arbitrary alignment).
+	unsafe fun Load4WordsChunkUnalignedPtr(p: *U8, off: I64) -> simd.U32x4 {
+		// SAFETY: Bounds and lifetime guaranteed by caller; byte-wise `LoadU32LEPtr` is align=1 UB-free.
+		unsafe {
+			simd.U32x4.New(
+				LoadU32LEPtr(p, off),
+				LoadU32LEPtr(p, off + 4),
+				LoadU32LEPtr(p, off + 8),
+				LoadU32LEPtr(p, off + 12),
+			)
 		}
 	}
 }
@@ -18,12 +34,22 @@ import core.simd
 	@Inline
 	// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned.
 	unsafe fun Load4WordsChunkPtr(p: *U8, off: I64) -> simd.U32x4 {
+		// SAFETY: Bounds and lifetime guaranteed by caller; `LoadU32LEPtr` is align=1 UB-free.
 		unsafe {
 			let tmp: Array[U32, 4] = [
 				LoadU32LEPtr(p, off), LoadU32LEPtr(p, off + 4), LoadU32LEPtr(p, off + 8),
 				LoadU32LEPtr(p, off + 12),
 			]
 			simd.U32x4.Load(tmp.AsPtr())
+		}
+	}
+
+	@Inline
+	// SAFETY: Caller guarantees `p + off .. p + off + 16` is in-bounds and pinned.
+	unsafe fun Load4WordsChunkUnalignedPtr(p: *U8, off: I64) -> simd.U32x4 {
+		// SAFETY: Bounds and lifetime guaranteed by caller.
+		unsafe {
+			Load4WordsChunkPtr(p, off)
 		}
 	}
 }

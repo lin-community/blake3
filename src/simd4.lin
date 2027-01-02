@@ -4,8 +4,36 @@
 import core.mem
 import core.simd
 
-/// Transposes 4 chunks x 16 message words at `off` into `msgPtr[0..64]`.
+/// Transposes 4 unaligned chunks x 16 message words at `off` into `msgPtr[0..64]`.
 // SAFETY: Caller guarantees `p0..p3` each have at least `off + 64` readable bytes and `msgPtr[0..64]` is writable.
+@Inline(false)
+@Cold
+unsafe fun Transpose4BlockMsgUnaligned(p0: *U8, p1: *U8, p2: *U8, p3: *U8, off: I64, msgPtr: *U32) {
+	// SAFETY: Pointer ranges guaranteed by caller; `Load4WordsChunkUnalignedPtr` uses align=1 byte loads.
+	unsafe {
+		var blkOff: I64 = 0
+		var dstOff: I64 = 0
+		for blkOff < 64 {
+			let v0 = Load4WordsChunkUnalignedPtr(p0, off + blkOff)
+			let v1 = Load4WordsChunkUnalignedPtr(p1, off + blkOff)
+			let v2 = Load4WordsChunkUnalignedPtr(p2, off + blkOff)
+			let v3 = Load4WordsChunkUnalignedPtr(p3, off + blkOff)
+			let z0 = v0.ZipLo(v2)
+			let z1 = v0.ZipHi(v2)
+			let z2 = v1.ZipLo(v3)
+			let z3 = v1.ZipHi(v3)
+			z0.ZipLo(z2).Store(msgPtr + dstOff + 0)
+			z0.ZipHi(z2).Store(msgPtr + dstOff + 4)
+			z1.ZipLo(z3).Store(msgPtr + dstOff + 8)
+			z1.ZipHi(z3).Store(msgPtr + dstOff + 12)
+			blkOff += 16
+			dstOff += 16
+		}
+	}
+}
+
+/// Transposes 4 aligned chunks x 16 message words at `off` into `msgPtr[0..64]`.
+// SAFETY: Caller guarantees `p0..p3` are 4-byte aligned with `off + 64` readable bytes and `msgPtr[0..64]` is writable.
 @Inline
 unsafe fun Transpose4BlockMsg(p0: *U8, p1: *U8, p2: *U8, p3: *U8, off: I64, msgPtr: *U32) {
 	unsafe {
@@ -133,6 +161,7 @@ unsafe fun HashMany4IntoPtr(keyWords: Array[U32, 8], basePtr: *U8, counter: U64,
 		let p1 = basePtr + CHUNK_LEN
 		let p2 = basePtr + CHUNK_LEN * 2
 		let p3 = basePtr + CHUNK_LEN * 3
+		let aligned = ((basePtr as USize) & 3usize) == 0usize
 
 		var blk: I64 = 0
 		for blk < 16 {
@@ -144,7 +173,11 @@ unsafe fun HashMany4IntoPtr(keyWords: Array[U32, 8], basePtr: *U8, counter: U64,
 			} else {
 				flags
 			}
-			Transpose4BlockMsg(p0, p1, p2, p3, off, msgPtr)
+			if aligned {
+				Transpose4BlockMsg(p0, p1, p2, p3, off, msgPtr)
+			} else {
+				Transpose4BlockMsgUnaligned(p0, p1, p2, p3, off, msgPtr)
+			}
 			Compress4BlockSimd(cvPtr, msgPtr, metaPtr, bf)
 			blk += 1
 		}

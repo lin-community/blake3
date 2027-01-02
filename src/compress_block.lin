@@ -45,7 +45,7 @@ import core.mem
 		out
 	}
 
-	// SAFETY: Caller guarantees `p[0..64]` is pinned and readable; `LoadU32LEPtr` handles any alignment.
+	// SAFETY: Caller guarantees `p[0..64]` is pinned and readable; handles arbitrary byte alignment safely.
 	@Inline
 	unsafe fun CompressBlockBytesCvPtr(
 		cv: Array[U32, 8],
@@ -56,22 +56,29 @@ import core.mem
 	) -> Array[U32, 8] {
 		// SAFETY: POD 8-word stack array fully initialized by `Compress1BlockSimdCvOutPtr` before return.
 		let out: Array[U32, 8] = unsafe mem.Uninit[Array[U32, 8]]()
-		// SAFETY: `cv` (8 U32s) and `out` (8 U32s) are aligned stack arrays; `p[0..64]` guaranteed by caller.
+		let ctrLo = (counter & 0xFFFFFFFFu64) as U32
+		let ctrHi = (counter >> 32u64) as U32
+		// SAFETY: `cv` and `out` are 4-byte aligned stack arrays; `p` alignment is checked before casting to `*U32`.
 		unsafe {
-			Compress1BlockSimdCvOutPtr(
-				cv.AsPtr(),
-				p as *U32,
-				(counter & 0xFFFFFFFFu64) as U32,
-				(counter >> 32u64) as U32,
-				blockLen,
-				flags,
-				out.AsPtr(),
-			)
+			if ((p as USize) & 3usize) == 0usize {
+				Compress1BlockSimdCvOutPtr(cv.AsPtr(), p as *U32, ctrLo, ctrHi, blockLen, flags, out.AsPtr())
+				return out
+			}
+			var words: Array[U32, 16] = [
+				LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
+				LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28),
+				LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36), LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44),
+				LoadU32LEPtr(p, 48), LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
+			]
+			Compress1BlockSimdCvOutPtr(cv.AsPtr(), words.AsPtr(), ctrLo, ctrHi, blockLen, flags, out.AsPtr())
+			if (flags & (KEYED_HASH | DERIVE_KEY_CONTEXT | DERIVE_KEY_MATERIAL)) != 0u32 {
+				ZeroizeU32Arr16(var words)
+			}
 		}
 		out
 	}
 
-	// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable on LE target.
+	// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable; handles arbitrary byte alignment safely.
 	unsafe fun CompressFullChunkPtr(
 		keyWords: Array[U32, 8],
 		chunkPtr: *U8,
@@ -82,9 +89,26 @@ import core.mem
 		let cv = keyWords
 		let ctrLo = (counter & 0xFFFFFFFFu64) as U32
 		let ctrHi = (counter >> 32u64) as U32
+		let aligned = ((chunkPtr as USize) & 3usize) == 0usize
 		// SAFETY: `cv` is a fixed 8-word aligned stack array; `chunkPtr[0..1024]` pinned and readable by caller.
 		unsafe {
 			let cvp = cv.AsPtr()
+			if aligned {
+				var blk: I64 = 0
+				for blk < 16 {
+					var bf = baseFlags
+					if blk == 0 {
+						bf |= CHUNK_START
+					}
+					if blk == 15 {
+						bf |= CHUNK_END | lastBlockExtraFlags
+					}
+					Compress1BlockSimdCvOutPtr(cvp, (chunkPtr + blk * 64) as *U32, ctrLo, ctrHi, 64u32, bf, cvp)
+					blk += 1
+				}
+				return cv
+			}
+			var words: Array[U32, 16] = Array.Zero()
 			var blk: I64 = 0
 			for blk < 16 {
 				var bf = baseFlags
@@ -94,8 +118,28 @@ import core.mem
 				if blk == 15 {
 					bf |= CHUNK_END | lastBlockExtraFlags
 				}
-				Compress1BlockSimdCvOutPtr(cvp, (chunkPtr + blk * 64) as *U32, ctrLo, ctrHi, 64u32, bf, cvp)
+				let bp = chunkPtr + blk * 64
+				words[0] = LoadU32LEPtr(bp, 0)
+				words[1] = LoadU32LEPtr(bp, 4)
+				words[2] = LoadU32LEPtr(bp, 8)
+				words[3] = LoadU32LEPtr(bp, 12)
+				words[4] = LoadU32LEPtr(bp, 16)
+				words[5] = LoadU32LEPtr(bp, 20)
+				words[6] = LoadU32LEPtr(bp, 24)
+				words[7] = LoadU32LEPtr(bp, 28)
+				words[8] = LoadU32LEPtr(bp, 32)
+				words[9] = LoadU32LEPtr(bp, 36)
+				words[10] = LoadU32LEPtr(bp, 40)
+				words[11] = LoadU32LEPtr(bp, 44)
+				words[12] = LoadU32LEPtr(bp, 48)
+				words[13] = LoadU32LEPtr(bp, 52)
+				words[14] = LoadU32LEPtr(bp, 56)
+				words[15] = LoadU32LEPtr(bp, 60)
+				Compress1BlockSimdCvOutPtr(cvp, words.AsPtr(), ctrLo, ctrHi, 64u32, bf, cvp)
 				blk += 1
+			}
+			if baseFlags != 0u32 {
+				ZeroizeU32Arr16(var words)
 			}
 		}
 		cv
