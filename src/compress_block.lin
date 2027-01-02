@@ -1,0 +1,310 @@
+//! Zero-GC BLAKE3 single-block and full-chunk compression dispatch (NEON/SSE2 fast path + portable scalar).
+@file:NoGC
+
+import core.bits
+import core.mem
+
+@When(BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .X86_64) {
+	/// BLAKE3 7-round compression function over pre-decoded message words.
+	/// Executes strictly in `@NoGC` mode with zero heap allocations.
+	pub fun CompressWords(
+		cv: Array[U32, 8],
+		blockWords: Array[U32, 16],
+		counter: U64,
+		blockLen: U32,
+		flags: U32,
+	) -> Array[U32, 16] {
+		// SAFETY: `cv` (8 U32s) and `blockWords` (16 U32s) are fixed 4-byte aligned stack arrays.
+		unsafe {
+			Compress1BlockSimdFullPtr(cv.AsPtr(), blockWords.AsPtr(), counter, blockLen, flags)
+		}
+	}
+
+	@Inline
+	fun CompressWordsCv(
+		cv: Array[U32, 8],
+		blockWords: Array[U32, 16],
+		counter: U64,
+		blockLen: U32,
+		flags: U32,
+	) -> Array[U32, 8] {
+		// SAFETY: POD 8-word stack array fully initialized by `Compress1BlockSimdCvOutPtr` before return.
+		let out: Array[U32, 8] = unsafe mem.Uninit[Array[U32, 8]]()
+		// SAFETY: `cv` (8 U32s), `blockWords` (64B LE), and `out` (8 U32s) are fixed aligned stack arrays.
+		unsafe {
+			Compress1BlockSimdCvOutPtr(
+				cv.AsPtr(),
+				blockWords.AsPtr(),
+				(counter & 0xFFFFFFFFu64) as U32,
+				(counter >> 32u64) as U32,
+				blockLen,
+				flags,
+				out.AsPtr(),
+			)
+		}
+		out
+	}
+
+	// SAFETY: Caller guarantees `p[0..64]` is pinned and readable; `LoadU32LEPtr` handles any alignment.
+	@Inline
+	unsafe fun CompressBlockBytesCvPtr(
+		cv: Array[U32, 8],
+		p: *U8,
+		counter: U64,
+		blockLen: U32,
+		flags: U32,
+	) -> Array[U32, 8] {
+		// SAFETY: POD 8-word stack array fully initialized by `Compress1BlockSimdCvOutPtr` before return.
+		let out: Array[U32, 8] = unsafe mem.Uninit[Array[U32, 8]]()
+		// SAFETY: `cv` (8 U32s) and `out` (8 U32s) are aligned stack arrays; `p[0..64]` guaranteed by caller.
+		unsafe {
+			Compress1BlockSimdCvOutPtr(
+				cv.AsPtr(),
+				p as *U32,
+				(counter & 0xFFFFFFFFu64) as U32,
+				(counter >> 32u64) as U32,
+				blockLen,
+				flags,
+				out.AsPtr(),
+			)
+		}
+		out
+	}
+
+	// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable on LE target.
+	unsafe fun CompressFullChunkPtr(
+		keyWords: Array[U32, 8],
+		chunkPtr: *U8,
+		counter: U64,
+		baseFlags: U32,
+		lastBlockExtraFlags: U32,
+	) -> Array[U32, 8] {
+		let cv = keyWords
+		let ctrLo = (counter & 0xFFFFFFFFu64) as U32
+		let ctrHi = (counter >> 32u64) as U32
+		// SAFETY: `cv` is a fixed 8-word aligned stack array; `chunkPtr[0..1024]` pinned and readable by caller.
+		unsafe {
+			let cvp = cv.AsPtr()
+			var blk: I64 = 0
+			for blk < 16 {
+				var bf = baseFlags
+				if blk == 0 {
+					bf |= CHUNK_START
+				}
+				if blk == 15 {
+					bf |= CHUNK_END | lastBlockExtraFlags
+				}
+				Compress1BlockSimdCvOutPtr(cvp, (chunkPtr + blk * 64) as *U32, ctrLo, ctrHi, 64u32, bf, cvp)
+				blk += 1
+			}
+		}
+		cv
+	}
+}
+
+@When(BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .X86_64) {
+	/// Portable 7-round scalar BLAKE3 compression using `core.bits.RotateRight32`.
+	pub fun CompressWords(
+		cv: Array[U32, 8],
+		blockWords: Array[U32, 16],
+		counter: U64,
+		blockLen: U32,
+		flags: U32,
+	) -> Array[U32, 16] {
+		var m0 = blockWords[0]
+		var m1 = blockWords[1]
+		var m2 = blockWords[2]
+		var m3 = blockWords[3]
+		var m4 = blockWords[4]
+		var m5 = blockWords[5]
+		var m6 = blockWords[6]
+		var m7 = blockWords[7]
+		var m8 = blockWords[8]
+		var m9 = blockWords[9]
+		var m10 = blockWords[10]
+		var m11 = blockWords[11]
+		var m12 = blockWords[12]
+		var m13 = blockWords[13]
+		var m14 = blockWords[14]
+		var m15 = blockWords[15]
+
+		var s0 = cv[0]
+		var s1 = cv[1]
+		var s2 = cv[2]
+		var s3 = cv[3]
+		var s4 = cv[4]
+		var s5 = cv[5]
+		var s6 = cv[6]
+		var s7 = cv[7]
+		var s8 = 0x6A09E667u32
+		var s9 = 0xBB67AE85u32
+		var s10 = 0x3C6EF372u32
+		var s11 = 0xA54FF53Au32
+		var s12 = (counter & 0xFFFFFFFFu64) as U32
+		var s13 = (counter >> 32u64) as U32
+		var s14 = blockLen
+		var s15 = flags
+
+		var round: I64 = 0
+		for round < 7 {
+			s0 = s0 + s4 + m0
+			s12 = bits.RotateRight32(s12 ^ s0, 16)
+			s8 += s12
+			s4 = bits.RotateRight32(s4 ^ s8, 12)
+			s0 = s0 + s4 + m1
+			s12 = bits.RotateRight32(s12 ^ s0, 8)
+			s8 += s12
+			s4 = bits.RotateRight32(s4 ^ s8, 7)
+
+			s1 = s1 + s5 + m2
+			s13 = bits.RotateRight32(s13 ^ s1, 16)
+			s9 += s13
+			s5 = bits.RotateRight32(s5 ^ s9, 12)
+			s1 = s1 + s5 + m3
+			s13 = bits.RotateRight32(s13 ^ s1, 8)
+			s9 += s13
+			s5 = bits.RotateRight32(s5 ^ s9, 7)
+
+			s2 = s2 + s6 + m4
+			s14 = bits.RotateRight32(s14 ^ s2, 16)
+			s10 += s14
+			s6 = bits.RotateRight32(s6 ^ s10, 12)
+			s2 = s2 + s6 + m5
+			s14 = bits.RotateRight32(s14 ^ s2, 8)
+			s10 += s14
+			s6 = bits.RotateRight32(s6 ^ s10, 7)
+
+			s3 = s3 + s7 + m6
+			s15 = bits.RotateRight32(s15 ^ s3, 16)
+			s11 += s15
+			s7 = bits.RotateRight32(s7 ^ s11, 12)
+			s3 = s3 + s7 + m7
+			s15 = bits.RotateRight32(s15 ^ s3, 8)
+			s11 += s15
+			s7 = bits.RotateRight32(s7 ^ s11, 7)
+
+			s0 = s0 + s5 + m8
+			s15 = bits.RotateRight32(s15 ^ s0, 16)
+			s10 += s15
+			s5 = bits.RotateRight32(s5 ^ s10, 12)
+			s0 = s0 + s5 + m9
+			s15 = bits.RotateRight32(s15 ^ s0, 8)
+			s10 += s15
+			s5 = bits.RotateRight32(s5 ^ s10, 7)
+
+			s1 = s1 + s6 + m10
+			s12 = bits.RotateRight32(s12 ^ s1, 16)
+			s11 += s12
+			s6 = bits.RotateRight32(s6 ^ s11, 12)
+			s1 = s1 + s6 + m11
+			s12 = bits.RotateRight32(s12 ^ s1, 8)
+			s11 += s12
+			s6 = bits.RotateRight32(s6 ^ s11, 7)
+
+			s2 = s2 + s7 + m12
+			s13 = bits.RotateRight32(s13 ^ s2, 16)
+			s8 += s13
+			s7 = bits.RotateRight32(s7 ^ s8, 12)
+			s2 = s2 + s7 + m13
+			s13 = bits.RotateRight32(s13 ^ s2, 8)
+			s8 += s13
+			s7 = bits.RotateRight32(s7 ^ s8, 7)
+
+			s3 = s3 + s4 + m14
+			s14 = bits.RotateRight32(s14 ^ s3, 16)
+			s9 += s14
+			s4 = bits.RotateRight32(s4 ^ s9, 12)
+			s3 = s3 + s4 + m15
+			s14 = bits.RotateRight32(s14 ^ s3, 8)
+			s9 += s14
+			s4 = bits.RotateRight32(s4 ^ s9, 7)
+
+			round += 1
+			if round < 7 {
+				let t0 = m0
+				let t1 = m1
+				m0 = m2
+				m2 = m3
+				m3 = m10
+				m10 = m12
+				m12 = m9
+				m9 = m11
+				m11 = m5
+				m5 = t0
+				m1 = m6
+				m6 = m4
+				m4 = m7
+				m7 = m13
+				m13 = m14
+				m14 = m15
+				m15 = m8
+				m8 = t1
+			}
+		}
+
+		[
+			s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15,
+			s8 ^ cv[0], s9 ^ cv[1], s10 ^ cv[2], s11 ^ cv[3], s12 ^ cv[4], s13 ^ cv[5], s14 ^ cv[6],
+			s15 ^ cv[7],
+		]
+	}
+
+	@Inline
+	fun CompressWordsCv(
+		cv: Array[U32, 8],
+		blockWords: Array[U32, 16],
+		counter: U64,
+		blockLen: U32,
+		flags: U32,
+	) -> Array[U32, 8] {
+		First8Words(CompressWords(cv, blockWords, counter, blockLen, flags))
+	}
+
+	// SAFETY: Caller guarantees `p[0..64]` is pinned and readable.
+	@Inline
+	unsafe fun CompressBlockBytesCvPtr(
+		cv: Array[U32, 8],
+		p: *U8,
+		counter: U64,
+		blockLen: U32,
+		flags: U32,
+	) -> Array[U32, 8] {
+		// SAFETY: `p[0..64]` contract upheld by caller.
+		unsafe {
+			let words: Array[U32, 16] = [
+				LoadU32LEPtr(p, 0), LoadU32LEPtr(p, 4), LoadU32LEPtr(p, 8), LoadU32LEPtr(p, 12),
+				LoadU32LEPtr(p, 16), LoadU32LEPtr(p, 20), LoadU32LEPtr(p, 24), LoadU32LEPtr(p, 28),
+				LoadU32LEPtr(p, 32), LoadU32LEPtr(p, 36), LoadU32LEPtr(p, 40), LoadU32LEPtr(p, 44),
+				LoadU32LEPtr(p, 48), LoadU32LEPtr(p, 52), LoadU32LEPtr(p, 56), LoadU32LEPtr(p, 60),
+			]
+			CompressWordsCv(cv, words, counter, blockLen, flags)
+		}
+	}
+
+	// SAFETY: Caller guarantees `chunkPtr[0..1024]` is pinned and readable.
+	unsafe fun CompressFullChunkPtr(
+		keyWords: Array[U32, 8],
+		chunkPtr: *U8,
+		counter: U64,
+		baseFlags: U32,
+		lastBlockExtraFlags: U32,
+	) -> Array[U32, 8] {
+		var cv = keyWords
+		// SAFETY: `chunkPtr[0..1024]` contract upheld by caller.
+		unsafe {
+			var blk: I64 = 0
+			for blk < 16 {
+				var bf = baseFlags
+				if blk == 0 {
+					bf |= CHUNK_START
+				}
+				if blk == 15 {
+					bf |= CHUNK_END | lastBlockExtraFlags
+				}
+				cv = CompressBlockBytesCvPtr(cv, chunkPtr + blk * 64, counter, 64u32, bf)
+				blk += 1
+			}
+		}
+		cv
+	}
+}

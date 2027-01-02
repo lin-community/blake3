@@ -1,0 +1,566 @@
+//! 4-way SIMD BLAKE3 XOF block generator and single-block/single-chunk NEON/SSE2 fast paths.
+@file:NoGC
+
+import core.mem
+import core.simd
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	@Inline
+	// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
+	unsafe fun StoreQuadRowsLE(r0: simd.U32x4, r1: simd.U32x4, r2: simd.U32x4, r3: simd.U32x4, dst: *U8, byteOff: I64) {
+		unsafe {
+			r0.Store((dst + byteOff) as *U32)
+			r1.Store((dst + 64 + byteOff) as *U32)
+			r2.Store((dst + 128 + byteOff) as *U32)
+			r3.Store((dst + 192 + byteOff) as *U32)
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@Inline
+	// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
+	unsafe fun StoreQuadRowsLE(r0: simd.U32x4, r1: simd.U32x4, r2: simd.U32x4, r3: simd.U32x4, dst: *U8, byteOff: I64) {
+		unsafe {
+			StoreU32LEPtr(dst, byteOff, r0.x0)
+			StoreU32LEPtr(dst, byteOff + 4, r0.x1)
+			StoreU32LEPtr(dst, byteOff + 8, r0.x2)
+			StoreU32LEPtr(dst, byteOff + 12, r0.x3)
+			StoreU32LEPtr(dst, 64 + byteOff, r1.x0)
+			StoreU32LEPtr(dst, 64 + byteOff + 4, r1.x1)
+			StoreU32LEPtr(dst, 64 + byteOff + 8, r1.x2)
+			StoreU32LEPtr(dst, 64 + byteOff + 12, r1.x3)
+			StoreU32LEPtr(dst, 128 + byteOff, r2.x0)
+			StoreU32LEPtr(dst, 128 + byteOff + 4, r2.x1)
+			StoreU32LEPtr(dst, 128 + byteOff + 8, r2.x2)
+			StoreU32LEPtr(dst, 128 + byteOff + 12, r2.x3)
+			StoreU32LEPtr(dst, 192 + byteOff, r3.x0)
+			StoreU32LEPtr(dst, 192 + byteOff + 4, r3.x1)
+			StoreU32LEPtr(dst, 192 + byteOff + 8, r3.x2)
+			StoreU32LEPtr(dst, 192 + byteOff + 12, r3.x3)
+		}
+	}
+}
+
+/// Stores 4 transposed `U32x4` lanes `[l0, l1, l2, l3]` of 4 consecutive words into
+/// `dst + lane*64 + byteOff` (`lane = 0..3`) in little-endian byte order.
+// SAFETY: Caller guarantees `dst + lane*64 + byteOff .. +16` is in-bounds and writable for lane=0..3.
+@Inline
+unsafe fun StoreTransposedQuadWords(
+	v0: simd.U32x4,
+	v1: simd.U32x4,
+	v2: simd.U32x4,
+	v3: simd.U32x4,
+	dst: *U8,
+	byteOff: I64,
+) {
+	// SAFETY: `dst + lane*64 + byteOff .. +16` contract upheld by caller for lane=0..3.
+	unsafe {
+		let lo0 = v0.ZipLo(v2)
+		let lo1 = v0.ZipHi(v2)
+		let lo2 = v1.ZipLo(v3)
+		let lo3 = v1.ZipHi(v3)
+		StoreQuadRowsLE(lo0.ZipLo(lo2), lo0.ZipHi(lo2), lo1.ZipLo(lo3), lo1.ZipHi(lo3), dst, byteOff)
+	}
+}
+
+/// Leaf 7-round unrolled 4-way XOF compression step keeping only `s0..s15` in SIMD registers
+/// (zero register spills) and writing all 256 transposed output bytes directly into `quadDst`.
+///
+/// SAFETY: Caller guarantees `cvPtr[0..32]`, `msgPtr[0..64]`, `metaPtr[0..8]`, and `quadDst[0..256]` are valid.
+unsafe fun Compress4XofStepSimd(cvPtr: *U32, msgPtr: *U32, metaPtr: *U32, blockLen: U32, flags: U32, quadDst: *U8) {
+	// SAFETY: All pointer ranges are guaranteed valid by the caller.
+	unsafe {
+		var s0 = simd.U32x4.Load(cvPtr + 0)
+		var s1 = simd.U32x4.Load(cvPtr + 4)
+		var s2 = simd.U32x4.Load(cvPtr + 8)
+		var s3 = simd.U32x4.Load(cvPtr + 12)
+		var s4 = simd.U32x4.Load(cvPtr + 16)
+		var s5 = simd.U32x4.Load(cvPtr + 20)
+		var s6 = simd.U32x4.Load(cvPtr + 24)
+		var s7 = simd.U32x4.Load(cvPtr + 28)
+		var s8 = simd.U32x4.Splat(0x6A09E667u32)
+		var s9 = simd.U32x4.Splat(0xBB67AE85u32)
+		var s10 = simd.U32x4.Splat(0x3C6EF372u32)
+		var s11 = simd.U32x4.Splat(0xA54FF53Au32)
+		var s12 = simd.U32x4.Load(metaPtr + 0)
+		var s13 = simd.U32x4.Load(metaPtr + 4)
+		var s14 = simd.U32x4.Splat(blockLen)
+		var s15 = simd.U32x4.Splat(flags)
+
+		// Round 0
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 0)
+		s12 = (s12 ^ s0).Rotr(16)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(12)
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 4)
+		s12 = (s12 ^ s0).Rotr(8)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(7)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 8)
+		s13 = (s13 ^ s1).Rotr(16)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(12)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 12)
+		s13 = (s13 ^ s1).Rotr(8)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(7)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 16)
+		s14 = (s14 ^ s2).Rotr(16)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(12)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 20)
+		s14 = (s14 ^ s2).Rotr(8)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(7)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 24)
+		s15 = (s15 ^ s3).Rotr(16)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(12)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 28)
+		s15 = (s15 ^ s3).Rotr(8)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(7)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 32)
+		s15 = (s15 ^ s0).Rotr(16)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(12)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 36)
+		s15 = (s15 ^ s0).Rotr(8)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(7)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 40)
+		s12 = (s12 ^ s1).Rotr(16)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(12)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 44)
+		s12 = (s12 ^ s1).Rotr(8)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(7)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 48)
+		s13 = (s13 ^ s2).Rotr(16)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(12)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 52)
+		s13 = (s13 ^ s2).Rotr(8)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(7)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 56)
+		s14 = (s14 ^ s3).Rotr(16)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(12)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 60)
+		s14 = (s14 ^ s3).Rotr(8)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(7)
+		// Round 1
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 8)
+		s12 = (s12 ^ s0).Rotr(16)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(12)
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 24)
+		s12 = (s12 ^ s0).Rotr(8)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(7)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 12)
+		s13 = (s13 ^ s1).Rotr(16)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(12)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 40)
+		s13 = (s13 ^ s1).Rotr(8)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(7)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 28)
+		s14 = (s14 ^ s2).Rotr(16)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(12)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 0)
+		s14 = (s14 ^ s2).Rotr(8)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(7)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 16)
+		s15 = (s15 ^ s3).Rotr(16)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(12)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 52)
+		s15 = (s15 ^ s3).Rotr(8)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(7)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 4)
+		s15 = (s15 ^ s0).Rotr(16)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(12)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 44)
+		s15 = (s15 ^ s0).Rotr(8)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(7)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 48)
+		s12 = (s12 ^ s1).Rotr(16)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(12)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 20)
+		s12 = (s12 ^ s1).Rotr(8)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(7)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 36)
+		s13 = (s13 ^ s2).Rotr(16)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(12)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 56)
+		s13 = (s13 ^ s2).Rotr(8)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(7)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 60)
+		s14 = (s14 ^ s3).Rotr(16)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(12)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 32)
+		s14 = (s14 ^ s3).Rotr(8)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(7)
+		// Round 2
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 12)
+		s12 = (s12 ^ s0).Rotr(16)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(12)
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 16)
+		s12 = (s12 ^ s0).Rotr(8)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(7)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 40)
+		s13 = (s13 ^ s1).Rotr(16)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(12)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 48)
+		s13 = (s13 ^ s1).Rotr(8)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(7)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 52)
+		s14 = (s14 ^ s2).Rotr(16)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(12)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 8)
+		s14 = (s14 ^ s2).Rotr(8)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(7)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 28)
+		s15 = (s15 ^ s3).Rotr(16)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(12)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 56)
+		s15 = (s15 ^ s3).Rotr(8)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(7)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 24)
+		s15 = (s15 ^ s0).Rotr(16)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(12)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 20)
+		s15 = (s15 ^ s0).Rotr(8)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(7)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 36)
+		s12 = (s12 ^ s1).Rotr(16)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(12)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 0)
+		s12 = (s12 ^ s1).Rotr(8)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(7)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 44)
+		s13 = (s13 ^ s2).Rotr(16)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(12)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 60)
+		s13 = (s13 ^ s2).Rotr(8)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(7)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 32)
+		s14 = (s14 ^ s3).Rotr(16)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(12)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 4)
+		s14 = (s14 ^ s3).Rotr(8)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(7)
+		// Round 3
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 40)
+		s12 = (s12 ^ s0).Rotr(16)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(12)
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 28)
+		s12 = (s12 ^ s0).Rotr(8)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(7)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 48)
+		s13 = (s13 ^ s1).Rotr(16)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(12)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 36)
+		s13 = (s13 ^ s1).Rotr(8)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(7)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 56)
+		s14 = (s14 ^ s2).Rotr(16)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(12)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 12)
+		s14 = (s14 ^ s2).Rotr(8)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(7)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 52)
+		s15 = (s15 ^ s3).Rotr(16)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(12)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 60)
+		s15 = (s15 ^ s3).Rotr(8)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(7)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 16)
+		s15 = (s15 ^ s0).Rotr(16)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(12)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 0)
+		s15 = (s15 ^ s0).Rotr(8)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(7)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 44)
+		s12 = (s12 ^ s1).Rotr(16)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(12)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 8)
+		s12 = (s12 ^ s1).Rotr(8)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(7)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 20)
+		s13 = (s13 ^ s2).Rotr(16)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(12)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 32)
+		s13 = (s13 ^ s2).Rotr(8)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(7)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 4)
+		s14 = (s14 ^ s3).Rotr(16)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(12)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 24)
+		s14 = (s14 ^ s3).Rotr(8)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(7)
+		// Round 4
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 48)
+		s12 = (s12 ^ s0).Rotr(16)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(12)
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 52)
+		s12 = (s12 ^ s0).Rotr(8)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(7)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 36)
+		s13 = (s13 ^ s1).Rotr(16)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(12)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 44)
+		s13 = (s13 ^ s1).Rotr(8)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(7)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 60)
+		s14 = (s14 ^ s2).Rotr(16)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(12)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 40)
+		s14 = (s14 ^ s2).Rotr(8)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(7)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 56)
+		s15 = (s15 ^ s3).Rotr(16)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(12)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 32)
+		s15 = (s15 ^ s3).Rotr(8)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(7)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 28)
+		s15 = (s15 ^ s0).Rotr(16)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(12)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 8)
+		s15 = (s15 ^ s0).Rotr(8)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(7)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 20)
+		s12 = (s12 ^ s1).Rotr(16)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(12)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 12)
+		s12 = (s12 ^ s1).Rotr(8)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(7)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 0)
+		s13 = (s13 ^ s2).Rotr(16)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(12)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 4)
+		s13 = (s13 ^ s2).Rotr(8)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(7)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 24)
+		s14 = (s14 ^ s3).Rotr(16)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(12)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 16)
+		s14 = (s14 ^ s3).Rotr(8)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(7)
+		// Round 5
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 36)
+		s12 = (s12 ^ s0).Rotr(16)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(12)
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 56)
+		s12 = (s12 ^ s0).Rotr(8)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(7)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 44)
+		s13 = (s13 ^ s1).Rotr(16)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(12)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 20)
+		s13 = (s13 ^ s1).Rotr(8)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(7)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 32)
+		s14 = (s14 ^ s2).Rotr(16)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(12)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 48)
+		s14 = (s14 ^ s2).Rotr(8)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(7)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 60)
+		s15 = (s15 ^ s3).Rotr(16)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(12)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 4)
+		s15 = (s15 ^ s3).Rotr(8)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(7)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 52)
+		s15 = (s15 ^ s0).Rotr(16)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(12)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 12)
+		s15 = (s15 ^ s0).Rotr(8)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(7)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 0)
+		s12 = (s12 ^ s1).Rotr(16)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(12)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 40)
+		s12 = (s12 ^ s1).Rotr(8)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(7)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 8)
+		s13 = (s13 ^ s2).Rotr(16)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(12)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 24)
+		s13 = (s13 ^ s2).Rotr(8)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(7)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 16)
+		s14 = (s14 ^ s3).Rotr(16)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(12)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 28)
+		s14 = (s14 ^ s3).Rotr(8)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(7)
+		// Round 6
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 44)
+		s12 = (s12 ^ s0).Rotr(16)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(12)
+		s0 = s0 + s4 + simd.U32x4.Load(msgPtr + 60)
+		s12 = (s12 ^ s0).Rotr(8)
+		s8 = s8 + s12
+		s4 = (s4 ^ s8).Rotr(7)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 20)
+		s13 = (s13 ^ s1).Rotr(16)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(12)
+		s1 = s1 + s5 + simd.U32x4.Load(msgPtr + 0)
+		s13 = (s13 ^ s1).Rotr(8)
+		s9 = s9 + s13
+		s5 = (s5 ^ s9).Rotr(7)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 4)
+		s14 = (s14 ^ s2).Rotr(16)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(12)
+		s2 = s2 + s6 + simd.U32x4.Load(msgPtr + 36)
+		s14 = (s14 ^ s2).Rotr(8)
+		s10 = s10 + s14
+		s6 = (s6 ^ s10).Rotr(7)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 32)
+		s15 = (s15 ^ s3).Rotr(16)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(12)
+		s3 = s3 + s7 + simd.U32x4.Load(msgPtr + 24)
+		s15 = (s15 ^ s3).Rotr(8)
+		s11 = s11 + s15
+		s7 = (s7 ^ s11).Rotr(7)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 56)
+		s15 = (s15 ^ s0).Rotr(16)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(12)
+		s0 = s0 + s5 + simd.U32x4.Load(msgPtr + 40)
+		s15 = (s15 ^ s0).Rotr(8)
+		s10 = s10 + s15
+		s5 = (s5 ^ s10).Rotr(7)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 8)
+		s12 = (s12 ^ s1).Rotr(16)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(12)
+		s1 = s1 + s6 + simd.U32x4.Load(msgPtr + 48)
+		s12 = (s12 ^ s1).Rotr(8)
+		s11 = s11 + s12
+		s6 = (s6 ^ s11).Rotr(7)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 12)
+		s13 = (s13 ^ s2).Rotr(16)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(12)
+		s2 = s2 + s7 + simd.U32x4.Load(msgPtr + 16)
+		s13 = (s13 ^ s2).Rotr(8)
+		s8 = s8 + s13
+		s7 = (s7 ^ s8).Rotr(7)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 28)
+		s14 = (s14 ^ s3).Rotr(16)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(12)
+		s3 = s3 + s4 + simd.U32x4.Load(msgPtr + 52)
+		s14 = (s14 ^ s3).Rotr(8)
+		s9 = s9 + s14
+		s4 = (s4 ^ s9).Rotr(7)
+
+		StoreTransposedQuadWords(s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, quadDst, 0)
+		StoreTransposedQuadWords(s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15, quadDst, 16)
+		StoreTransposedQuadWords(
+			s8 ^ simd.U32x4.Load(cvPtr + 0),
+			s9 ^ simd.U32x4.Load(cvPtr + 4),
+			s10 ^ simd.U32x4.Load(cvPtr + 8),
+			s11 ^ simd.U32x4.Load(cvPtr + 12),
+			quadDst,
+			32,
+		)
+		StoreTransposedQuadWords(
+			s12 ^ simd.U32x4.Load(cvPtr + 16),
+			s13 ^ simd.U32x4.Load(cvPtr + 20),
+			s14 ^ simd.U32x4.Load(cvPtr + 24),
+			s15 ^ simd.U32x4.Load(cvPtr + 28),
+			quadDst,
+			48,
+		)
+	}
+}
