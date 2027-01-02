@@ -19,7 +19,7 @@ Add `blake3` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/blake3" = "0.1.8"
+"lin-community/blake3" = "0.1.9"
 ```
 
 ## Usage
@@ -107,8 +107,11 @@ Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0` (`lin bench --opt 
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
-lin test --no-cache .
+lin check --deny-warnings --include-tests .
+lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
+lin test --no-cache --race -v .
+lin test --no-cache --ubsan -v .
 ```
 
 ## License

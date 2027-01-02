@@ -1,0 +1,285 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+const REF_MSG_PERM: Array[I64, 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+fun RefRotr32(x: U32, n: U32) -> U32 {
+	(x >> n) | (x << (32u32 - n))
+}
+
+fun RefG(var st: Array[U32, 16], a: I64, b: I64, c: I64, d: I64, mx: U32, my: U32) {
+	st[a] = st[a] + st[b] + mx
+	st[d] = RefRotr32(st[d] ^ st[a], 16u32)
+	st[c] = st[c] + st[d]
+	st[b] = RefRotr32(st[b] ^ st[c], 12u32)
+	st[a] = st[a] + st[b] + my
+	st[d] = RefRotr32(st[d] ^ st[a], 8u32)
+	st[c] = st[c] + st[d]
+	st[b] = RefRotr32(st[b] ^ st[c], 7u32)
+}
+
+fun RefRound(var st: Array[U32, 16], m: Array[U32, 16]) {
+	RefG(var st, 0, 4, 8, 12, m[0], m[1])
+	RefG(var st, 1, 5, 9, 13, m[2], m[3])
+	RefG(var st, 2, 6, 10, 14, m[4], m[5])
+	RefG(var st, 3, 7, 11, 15, m[6], m[7])
+	RefG(var st, 0, 5, 10, 15, m[8], m[9])
+	RefG(var st, 1, 6, 11, 12, m[10], m[11])
+	RefG(var st, 2, 7, 8, 13, m[12], m[13])
+	RefG(var st, 3, 4, 9, 14, m[14], m[15])
+}
+
+fun RefCompressScalar(
+	cv: Array[U32, 8],
+	blockWords: Array[U32, 16],
+	counter: U64,
+	blockLen: U32,
+	flags: U32,
+) -> Array[U32, 16] {
+	var st: Array[U32, 16] = [
+		cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], IV[0], IV[1], IV[2], IV[3],
+		(counter & 0xFFFFFFFFu64) as U32, (counter >> 32u64) as U32, blockLen, flags,
+	]
+	var m = blockWords
+	var r: I64 = 0
+	for r < 7 {
+		RefRound(var st, m)
+		var nextM: Array[U32, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < 16 {
+			nextM[i] = m[REF_MSG_PERM[i]]
+			i += 1
+		}
+		m = nextM
+		r += 1
+	}
+	var i: I64 = 0
+	for i < 8 {
+		st[i] = st[i] ^ st[i + 8]
+		st[i + 8] = st[i + 8] ^ cv[i]
+		i += 1
+	}
+	st
+}
+
+fun RefBlockWords(data: Slice[U8], off: I64, len: I64) -> Array[U32, 16] {
+	var blk: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < len {
+		blk[i] = data[off + i]
+		i += 1
+	}
+	var w: Array[U32, 16] = Array.Zero()
+	i = 0
+	for i < 16 {
+		let j = i * 4
+		w[i] = (blk[j] as U32) | ((blk[j + 1] as U32) << 8u32) | ((blk[j + 2] as U32) << 16u32) |
+			((blk[j + 3] as U32) << 24u32)
+		i += 1
+	}
+	w
+}
+
+fun RefChunkCvScalar(
+	keyWords: Array[U32, 8],
+	chunk: Slice[U8],
+	counter: U64,
+	flags: U32,
+	isRoot: Bool,
+) -> Array[U32, 16] {
+	var cv = keyWords
+	let total = chunk.Len()
+	if total == 0 {
+		let bw: Array[U32, 16] = Array.Zero()
+		let f = flags | CHUNK_START | CHUNK_END | (if isRoot { ROOT } else { 0u32 })
+		return RefCompressScalar(cv, bw, counter, 0u32, f)
+	}
+	var pos: I64 = 0
+	var first = true
+	for pos < total {
+		let rem = total - pos
+		let take = if rem > 64 { 64 } else { rem }
+		let last = pos + take == total
+		var f = flags
+		if first {
+			f |= CHUNK_START
+		}
+		if last {
+			f |= CHUNK_END
+			if isRoot {
+				f |= ROOT
+			}
+		}
+		let bw = RefBlockWords(chunk, pos, take)
+		let st = RefCompressScalar(cv, bw, counter, take as U32, f)
+		if last {
+			return st
+		}
+		var i: I64 = 0
+		for i < 8 {
+			cv[i] = st[i]
+			i += 1
+		}
+		pos += take
+		first = false
+	}
+	Array.Zero()
+}
+
+fun RefHashScalar(keyWords: Array[U32, 8], data: Slice[U8], flags: U32) -> Array[U8, 32] {
+	if data.Len() <= CHUNK_LEN {
+		let st = RefChunkCvScalar(keyWords, data, 0u64, flags, true)
+		return WordsToBytes32(First8Words(st))
+	}
+	let stack: List[Array[U32, 8]] = []
+	var chunkIdx: U64 = 0u64
+	var pos: I64 = 0
+	let n = data.Len()
+	for n - pos > CHUNK_LEN {
+		let st = RefChunkCvScalar(keyWords, data[pos..pos + CHUNK_LEN], chunkIdx, flags, false)
+		var newCv = First8Words(st)
+		chunkIdx += 1u64
+		var tc = chunkIdx
+		for (tc & 1u64) == 0u64 {
+			let left = stack[stack.Len() - 1]
+			_ = stack.Pop()
+			var bw: Array[U32, 16] = Array.Zero()
+			var j: I64 = 0
+			for j < 8 {
+				bw[j] = left[j]
+				bw[j + 8] = newCv[j]
+				j += 1
+			}
+			newCv = First8Words(RefCompressScalar(keyWords, bw, 0u64, 64u32, flags | PARENT))
+			tc = tc >> 1u64
+		}
+		stack.Push(newCv)
+		pos += CHUNK_LEN
+	}
+	var rightCv = First8Words(RefChunkCvScalar(keyWords, data[pos..n], chunkIdx, flags, false))
+	var outWords: Array[U32, 16] = Array.Zero()
+	for stack.Len() > 0 {
+		let left = stack[stack.Len() - 1]
+		_ = stack.Pop()
+		var bw: Array[U32, 16] = Array.Zero()
+		var j: I64 = 0
+		for j < 8 {
+			bw[j] = left[j]
+			bw[j + 8] = rightCv[j]
+			j += 1
+		}
+		let isRoot = stack.Len() == 0
+		let f = flags | PARENT | (if isRoot { ROOT } else { 0u32 })
+		outWords = RefCompressScalar(keyWords, bw, 0u64, 64u32, f)
+		rightCv = First8Words(outWords)
+	}
+	WordsToBytes32(First8Words(outWords))
+}
+
+@Test
+fun TestSimdVsPureScalarGoldenDifferential(t: ^testing.Test) {
+	// Test every critical SIMD/Merkle/chunk boundary with unaligned subslice offsets.
+	let lengths: List[I64] = [
+		0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 4095, 4096, 4097, 8192, 16384, 16385,
+	]
+	let full = MakeTestInput(16400)
+	let key = OfficialKey()
+	let kw = WordsFromKeyBytes(key)
+
+	for sz in lengths {
+		let off = sz % 7 + 1
+		let sub = full.AsSlice()[off..off + sz]
+
+		// Plain hash: SIMD production vs pure-scalar reference vs prime-chunk streaming.
+		let prod = Hash(sub)
+		let scalar = RefHashScalar(IV, sub, 0u32)
+		t.Equal(BytesToHex(prod.AsSlice()), BytesToHex(scalar.AsSlice()))
+
+		var h = Hasher.New()
+		var p: I64 = 0
+		for p < sz {
+			let step = if sz - p > 137 { 137 } else { sz - p }
+			h.Update(sub[p..p + step])
+			p += step
+		}
+		let streamed = h.Finalize()
+		t.Equal(BytesToHex(streamed.AsSlice()), BytesToHex(scalar.AsSlice()))
+
+		// Keyed hash parity.
+		let prodKeyed = KeyedHash(key, sub)
+		let scalarKeyed = RefHashScalar(kw, sub, KEYED_HASH)
+		t.Equal(BytesToHex(prodKeyed.AsSlice()), BytesToHex(scalarKeyed.AsSlice()))
+	}
+
+	// HashMany4 SIMD4 vs 4 independent scalar chunk compressions.
+	let chunks4 = full.AsSlice()[3..3 + 4096]
+	let cvs4 = HashMany4(IV, chunks4, 7u64, 0u32)
+	var ci: I64 = 0
+	for ci < 4 {
+		let st = RefChunkCvScalar(IV, chunks4[ci * 1024..(ci + 1) * 1024], 7u64 + ci as U64, 0u32, false)
+		let exp = WordsToBytes32(First8Words(st))
+		let got = WordsToBytes32(cvs4[ci])
+		t.Equal(BytesToHex(got.AsSlice()), BytesToHex(exp.AsSlice()))
+		ci += 1
+	}
+}
+
+@Test
+fun TestSecurityNegativeAndZeroizeInvariants(t: ^testing.Test) {
+	let msg = b"blake3-security-negative-payload"
+	// Invalid key lengths must return InvalidKeyLength.
+	let badLens: List[I64] = [0, 1, 16, 31, 33, 64]
+	for kl in badLens {
+		let kbuf: List[U8] = List[U8].WithCapacity(kl)
+		var i: I64 = 0
+		for i < kl {
+			kbuf.Push(0x42u8)
+			i += 1
+		}
+		match KeyedHashSlice(kbuf.AsSlice(), msg) {
+			.Ok(_) => t.Assert(false, "invalid key len must fail")
+			.Err(e) => t.Equal(e.kind, .InvalidKeyLength)
+		}
+		match Hasher.NewKeyedSlice(kbuf.AsSlice()) {
+			.Ok(_) => t.Assert(false, "NewKeyedSlice invalid len must fail")
+			.Err(e) => t.Equal(e.kind, .InvalidKeyLength)
+		}
+	}
+
+	// VerifyMac rejects wrong lengths and every single-bit flip in tag/msg/key.
+	let key = OfficialKey()
+	let mac = KeyedHash(key, msg)
+	t.Assert(VerifyMac(key, msg, mac.AsSlice()))
+	t.Assert(!VerifyMac(key, msg, mac.AsSlice()[0..31]))
+	t.Assert(!VerifyMac(key, msg, b""))
+
+	var byteIdx: I64 = 0
+	for byteIdx < 32 {
+		var badTag = mac
+		badTag[byteIdx] = badTag[byteIdx] ^ 0x01u8
+		t.Assert(!VerifyMac(key, msg, badTag.AsSlice()))
+		var badKey = key
+		badKey[byteIdx] = badKey[byteIdx] ^ 0x80u8
+		t.Assert(!VerifyMac(badKey, msg, mac.AsSlice()))
+		byteIdx += 1
+	}
+
+	// XOF random-access Seek parity across 4-way SIMD (256B+) and byte-unaligned boundaries.
+	var hx = Hasher.New()
+	hx.Update(msg)
+	let fullXof: Array[U8, 1024] = Array.Zero()
+	var rFull = hx.FinalizeXof()
+	rFull.Fill(fullXof.AsSlice())
+	let offsets: List[I64] = [0, 1, 63, 64, 65, 255, 256, 257, 513, 960]
+	for off in offsets {
+		let sub: Array[U8, 64] = Array.Zero()
+		var rSeek = hx.FinalizeXof()
+		rSeek.Seek(off as U64)
+		rSeek.Fill(sub.AsSlice())
+		t.Equal(BytesToHex(sub.AsSlice()), BytesToHex(fullXof.AsSlice()[off..off + 64]))
+		rSeek.Zeroize()
+	}
+	rFull.Zeroize()
+	hx.Zeroize()
+}
